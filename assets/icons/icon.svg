@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128">
+  <rect x="6" y="6" width="116" height="116" rx="26" fill="#FBF9F5" stroke="#DDD5C7" stroke-width="3.5"/>
+  <rect x="13" y="13" width="102" height="102" rx="20" fill="none" stroke="#F2ECE1" stroke-width="1.5"/>
+
+  <!-- Nib collar -->
+  <rect x="44" y="21" width="40" height="10" rx="3.5" fill="#264D73"/>
+
+  <!-- Fountain pen nib -->
+  <path d="M46 34 L82 34 L88 51 L64 81 L40 51 Z" fill="#1D1B18"/>
+  <circle cx="64" cy="51" r="5.2" fill="#FBF9F5"/>
+  <line x1="64" y1="55.5" x2="64" y2="81" stroke="#FBF9F5" stroke-width="3.2" stroke-linecap="round"/>
+
+  <!-- Cadence rhythm baseline -->
+  <path d="M25 97 L43 97 L51 87 L62 105 L73 89 L81 97 L103 97"
+        fill="none" stroke="#264D73" stroke-width="6.5" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

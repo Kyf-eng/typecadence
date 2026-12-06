@@ -1,0 +1,34 @@
+{
+  "manifest_version": 3,
+  "name": "TypeCadence",
+  "description": "Local 1M neural typing rhythm and step-verified text playback for Google Docs.",
+  "version": "0.3.0",
+  "minimum_chrome_version": "118",
+  "icons": {
+    "16": "icons/icon-16.png",
+    "32": "icons/icon-32.png",
+    "48": "icons/icon-48.png",
+    "128": "icons/icon-128.png"
+  },
+  "permissions": ["debugger", "offscreen", "sidePanel", "storage", "scripting", "webNavigation"],
+  "host_permissions": ["https://docs.google.com/document/*"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self' 'wasm-unsafe-eval'; object-src 'self';"
+  },
+  "background": { "service_worker": "background.js" },
+  "side_panel": { "default_path": "sidepanel.html" },
+  "action": {
+    "default_icon": {
+      "16": "icons/icon-16.png",
+      "32": "icons/icon-32.png"
+    },
+    "default_title": "打开 TypeCadence 侧栏"
+  },
+  "content_scripts": [
+    {
+      "matches": ["https://docs.google.com/document/*"],
+      "js": ["page.js"],
+      "run_at": "document_start"
+    }
+  ]
+}

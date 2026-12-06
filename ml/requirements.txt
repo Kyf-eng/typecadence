@@ -1,0 +1,8 @@
+numpy>=1.26
+torch>=2.2
+onnx>=1.16
+onnxruntime>=1.18
+scipy>=1.11
+pytest>=8.0
+# Optional for graph simplification during Colab export:
+# onnxsim>=0.4.36

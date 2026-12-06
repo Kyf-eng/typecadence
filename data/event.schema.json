@@ -1,0 +1,50 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "Typing event v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["schema_version", "source", "task", "participant", "session", "seq", "t_ms", "kind"],
+  "properties": {
+    "schema_version": { "const": 1 },
+    "source": { "enum": ["klicke", "aalto-136m", "kupa-keys", "conijn-revisions", "local"] },
+    "task": { "enum": ["copy", "free-writing", "argument", "abstract"] },
+    "participant": { "type": ["string", "null"] },
+    "session": { "type": "string", "minLength": 1 },
+    "seq": { "type": "integer", "minimum": 0 },
+    "t_ms": { "type": "number", "minimum": 0 },
+    "kind": { "enum": ["key_down", "key_up", "pointer", "edit", "revision"] },
+    "key": { "type": "string" },
+    "code": { "type": "string" },
+    "key_code": { "type": "integer" },
+    "repeat": { "type": "boolean" },
+    "modifiers": { "type": "array", "uniqueItems": true, "items": { "enum": ["alt", "ctrl", "meta", "shift"] } },
+    "cursor": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["start", "end", "basis"],
+      "properties": {
+        "start": { "type": "integer", "minimum": 0 },
+        "end": { "type": "integer", "minimum": 0 },
+        "basis": { "enum": ["at_event", "source_row"] }
+      }
+    },
+    "action": { "type": "string", "minLength": 1 },
+    "text": { "type": "string" },
+    "revision": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["is_revision", "immediate", "end_ms", "inserted_chars", "deleted_chars"],
+      "properties": {
+        "is_revision": { "type": "boolean" },
+        "immediate": { "type": "boolean" },
+        "end_ms": { "type": "number", "minimum": 0 },
+        "inserted_chars": { "type": "integer", "minimum": 0 },
+        "deleted_chars": { "type": "integer", "minimum": 0 }
+      }
+    }
+  },
+  "allOf": [
+    { "if": { "properties": { "kind": { "enum": ["key_down", "key_up"] } } }, "then": { "required": ["key"] } },
+    { "if": { "properties": { "kind": { "const": "revision" } } }, "then": { "required": ["revision"] } }
+  ]
+}

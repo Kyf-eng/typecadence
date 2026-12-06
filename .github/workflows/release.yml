@@ -1,0 +1,52 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+
+permissions:
+  contents: write
+
+jobs:
+  package-and-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Typecheck
+        run: npm run typecheck
+
+      - name: Run unit tests
+        run: npm test
+
+      - name: Build and package Chrome MV3 extension
+        run: npm run package
+
+      - name: Validate release archive contents
+        run: |
+          ZIP_FILE=$(ls release/typecadence-v*.zip | head -n 1)
+          test -f "$ZIP_FILE"
+          unzip -Z1 "$ZIP_FILE" | grep -qx "manifest.json"
+          if unzip -Z1 "$ZIP_FILE" | grep -Eq '(\.DS_Store$|\.map$|^dist/|data/_raw|data/samples|\.venv|ml/artifacts)'; then
+            echo "Unexpected files found in release ZIP"
+            exit 1
+          fi
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            release/typecadence-v*.zip
+            release/typecadence-v*.zip.sha256

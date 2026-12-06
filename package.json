@@ -1,0 +1,25 @@
+{
+  "name": "typecadence",
+  "version": "0.3.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=22.18"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit && tsc -p tsconfig.node.json --noEmit",
+    "build": "npm run typecheck && node scripts/build.mjs",
+    "package": "npm run build && node scripts/package.mjs",
+    "test": "node --test tests/*.test.mjs",
+    "test:browser": "node tests/browser.mjs"
+  },
+  "devDependencies": {
+    "@types/chrome": "0.3.9",
+    "@types/node": "^26.6.11",
+    "esbuild": "0.25.12",
+    "onnxruntime-node": "^1.31.1",
+    "onnxruntime-web": "^1.31.1",
+    "playwright-core": "1.58.2",
+    "typescript": "5.9.3"
+  }
+}

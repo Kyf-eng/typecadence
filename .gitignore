@@ -1,0 +1,16 @@
+node_modules/
+.DS_Store
+data/_raw/
+data/samples/
+.venv/
+ml/artifacts/
+**/__pycache__/
+.pytest_cache/
+*.pyc
+dist/
+release/
+*.zip
+test-results/
+playwright-report/
+docs/archive/
+PLAN-V0.3.md

@@ -1,0 +1,224 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TypeCadence</title>
+  <link rel="stylesheet" href="sidepanel.css">
+  <script src="sidepanel.js" defer></script>
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar">
+      <div class="brand">
+        <svg class="brand-mark" width="18" height="18" viewBox="0 0 128 128" aria-hidden="true">
+          <rect x="6" y="6" width="116" height="116" rx="26" fill="var(--surface)" stroke="var(--border)" stroke-width="5"/>
+          <rect x="44" y="21" width="40" height="10" rx="3.5" fill="var(--accent)"/>
+          <path d="M46 34 L82 34 L88 51 L64 81 L40 51 Z" fill="var(--ink)"/>
+          <circle cx="64" cy="51" r="5.2" fill="var(--surface)"/>
+          <line x1="64" y1="55.5" x2="64" y2="81" stroke="var(--surface)" stroke-width="3.5" stroke-linecap="round"/>
+          <path d="M25 97 L43 97 L51 87 L62 105 L73 89 L81 97 L103 97" fill="none" stroke="var(--accent)" stroke-width="7.5" stroke-linecap="round" stroke-linejoin="round"/>
+        </svg>
+        <h1 class="brand-name">TypeCadence</h1>
+        <span id="status" class="phase-pill" data-tone="idle">正在连接</span>
+      </div>
+      <nav class="tab-switch" role="tablist" aria-label="面板视图">
+        <button id="tab-write" class="tab-btn is-active" type="button" role="tab" aria-selected="true" aria-controls="panel-write">写作</button>
+        <button id="tab-settings" class="tab-btn" type="button" role="tab" aria-selected="false" aria-controls="panel-settings">设置</button>
+      </nav>
+    </header>
+
+    <main class="content-scroll">
+      <section id="panel-write" class="tab-panel" role="tabpanel" aria-labelledby="tab-write">
+        <div class="toolbar-row">
+          <div class="seg-control seg-compact" role="group" aria-label="写作模式">
+            <button id="mode-single" class="seg-btn is-active" type="button" aria-pressed="true">单篇</button>
+            <button id="mode-queue" class="seg-btn" type="button" aria-pressed="false">多题队列</button>
+          </div>
+          <button id="read-context" class="outline-btn compact-btn" type="button" title="读取 Docs 当前光标上下与附近题干">
+            <svg width="13" height="13" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+              <path d="M3 4h10M3 8h7M3 12h5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>
+              <path d="M12.5 9.5v4m0 0-1.7-1.7m1.7 1.7 1.7-1.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+            <span>读回题干</span>
+          </button>
+        </div>
+
+        <div id="queue-bar" class="queue-bar" hidden>
+          <div id="queue-pills" class="queue-pills" role="list" aria-label="题目队列"></div>
+          <div class="queue-tools">
+            <button id="queue-add" class="ghost-chip" type="button">+ 加题</button>
+            <button id="queue-split" class="ghost-chip" type="button" title="以单独一行 --- 拆分为多题">按 --- 拆分</button>
+          </div>
+        </div>
+
+        <div id="split-hint" class="split-hint" hidden>
+          <span>检测到 <code>---</code> 分隔符</span>
+          <button id="split-to-queue" class="text-btn" type="button">拆分为多题队列</button>
+        </div>
+
+        <div id="prompt-strip" class="prompt-strip" hidden>
+          <div class="prompt-strip-head">
+            <span class="prompt-tag">题干对照</span>
+            <button id="prompt-clear" class="icon-clear" type="button" aria-label="清除题干引用" title="清除题干引用">×</button>
+          </div>
+          <p id="prompt-text" class="prompt-text"></p>
+        </div>
+
+        <div class="editor-wrap">
+          <label for="draft" id="text-title" class="sr-only">要写入的纯文本</label>
+          <textarea id="draft" rows="7" autocapitalize="off" autocomplete="off" spellcheck="false"
+            aria-describedby="text-count text-issue"
+            placeholder="输入或粘贴英文纯文本&#10;支持 [[draft: 草稿 =&gt; 终稿]] 改写标记，或用单独一行 --- 分隔多题"></textarea>
+          <div class="meta-row">
+            <p id="text-count" class="meta-line"></p>
+            <details id="preview-details" class="preview-details">
+              <summary>改写预览</summary>
+              <pre id="sample"></pre>
+            </details>
+          </div>
+          <p id="text-issue" class="issue-banner" role="status" hidden></p>
+          <p id="fixture-note" class="fixture-banner" hidden>已加载 39 键回归夹具，编辑文本会切回自定义输入。</p>
+        </div>
+
+        <div id="anchor-strip" class="anchor-strip" hidden>
+          <span class="anchor-label">插入点</span>
+          <div class="anchor-track">
+            <span id="anchor-before" class="anchor-before"></span>
+            <span class="caret-bar" aria-hidden="true"></span>
+            <span id="anchor-after" class="anchor-after"></span>
+          </div>
+        </div>
+
+        <div id="preferences" class="pref-card" data-reviewed="false">
+          <div class="pref-row">
+            <label class="pref-check">
+              <input id="review-preferences" type="checkbox">
+              <span id="review-label">Docs 偏好设置待确认</span>
+            </label>
+            <button id="pref-details-btn" class="text-btn" type="button" hidden>核对说明</button>
+          </div>
+          <p id="pref-help-body" class="pref-body">在 Docs「工具 → 偏好设置」关闭智能引号、自动列表、链接和拼写替换，确保字符与结构原样落盘。</p>
+        </div>
+
+        <aside id="accessibility-help" class="help-callout" hidden>
+          <p>在 Google Docs 中，打开<strong>工具 → 无障碍设置</strong>，启用屏幕阅读器和盲文支持。</p>
+          <p>如果已经开启，请回到可编辑的普通正文行放置光标，再点「重新检查」或「继续核对」。</p>
+          <a href="https://support.google.com/docs/answer/6282736" target="_blank" rel="noreferrer">Google Docs 操作说明</a>
+        </aside>
+      </section>
+
+      <section id="panel-settings" class="tab-panel" role="tabpanel" aria-labelledby="tab-settings" hidden>
+        <div class="setting-section">
+          <div class="setting-head">
+            <h2 id="rhythm-title">节奏引擎</h2>
+            <span id="rhythm-badge" class="badge">ONNX 默认</span>
+          </div>
+          <select id="rhythm-engine" class="sr-only" aria-label="模型选择">
+            <option value="onnx">本地 AI 模型（RhythmGPT-1M）</option>
+            <option value="heuristic">规则引擎（Heuristic）</option>
+          </select>
+          <div id="engine-seg" class="seg-control" role="group" aria-label="模型选择">
+            <button class="seg-btn" type="button" data-value="onnx">RhythmGPT-1M 本地 AI</button>
+            <button class="seg-btn" type="button" data-value="heuristic">启发式规则</button>
+          </div>
+          <p id="rhythm-status" class="note">待命中：将使用本地 RhythmGPT-1M（72 WPM · 自由写作）。</p>
+          <p id="rhythm-fallback" class="issue-banner" role="status" hidden></p>
+        </div>
+
+        <div class="setting-section">
+          <div class="setting-field">
+            <span class="setting-label">节奏模式</span>
+            <select id="rhythm-mode" class="sr-only" aria-label="节奏模式">
+              <option value="compose">自由写作</option>
+              <option value="copy">抄写对照</option>
+            </select>
+            <div id="mode-seg" class="seg-control" role="group" aria-label="节奏模式">
+              <button class="seg-btn" type="button" data-value="compose">自由写作</button>
+              <button class="seg-btn" type="button" data-value="copy">抄写对照</button>
+            </div>
+            <p id="rhythm-mode-note" class="note" hidden>启发式规则模式下不区分写作/抄写模式。</p>
+          </div>
+
+          <div class="setting-field">
+            <span class="setting-label">修订强度</span>
+            <select id="revision-level" class="sr-only" aria-label="修订强度">
+              <option value="normal">标准（约 10–13%）</option>
+              <option value="high">深度（约 15–18%）</option>
+              <option value="low">轻度（约 6–8%）</option>
+              <option value="none">关闭（0% 零退格）</option>
+            </select>
+            <div id="revision-seg" class="seg-control seg-4" role="group" aria-label="修订强度">
+              <button class="seg-btn" type="button" data-value="none">关闭</button>
+              <button class="seg-btn" type="button" data-value="low">轻度</button>
+              <button class="seg-btn" type="button" data-value="normal">标准</button>
+              <button class="seg-btn" type="button" data-value="high">深度</button>
+            </div>
+          </div>
+
+          <label class="slider-field" for="rhythm-wpm">
+            <div class="slider-head">
+              <span class="setting-label">目标速度</span>
+              <output id="rhythm-wpm-value" class="mono-num">72 WPM</output>
+            </div>
+            <input id="rhythm-wpm" type="range" min="40" max="120" step="2" value="72">
+            <div class="slider-ticks" aria-hidden="true">
+              <span>40</span>
+              <span>72</span>
+              <span>100</span>
+              <span>120</span>
+            </div>
+          </label>
+        </div>
+
+        <div class="setting-section">
+          <label class="toggle-row" for="blur">
+            <span>窗口失焦时暂停</span>
+            <input id="blur" type="checkbox" disabled>
+          </label>
+        </div>
+
+        <details id="task-details" class="dev-details">
+          <summary>开发者与诊断</summary>
+          <div class="dev-body">
+            <button id="fixture" class="outline-btn" type="button">载入 39 键回归夹具</button>
+            <ul id="diagnostics" class="diagnostics" aria-label="任务诊断记录"></ul>
+          </div>
+        </details>
+      </section>
+    </main>
+
+    <footer class="panel-footer">
+      <div id="progress-wrap" class="progress-wrap" hidden>
+        <div class="progress-bars" aria-hidden="true">
+          <progress id="sent-bar" max="1" value="0"></progress>
+          <progress id="confirmed-bar" max="1" value="0"></progress>
+        </div>
+        <div class="progress-meta">
+          <span class="mono-num">
+            已确认 <output id="confirmed">0</output>
+            <span class="sr-only">已派发 <output id="sent">0</output></span>
+            <span id="eta-remaining"></span>
+          </span>
+          <span id="retries-pill" class="retries-pill" hidden>补发 <output id="retries">0</output></span>
+        </div>
+      </div>
+
+      <div class="footer-status">
+        <p id="message" class="status-message" role="status">正在读取任务状态。</p>
+        <p id="window-note" class="window-note" hidden>独立窗口运行中 · 可随时从工具栏重新打开侧栏</p>
+      </div>
+
+      <div class="actions" aria-label="任务操作">
+        <button id="check" class="primary" type="button" disabled>检查光标位置</button>
+        <button id="start" class="primary" type="button" disabled hidden>开始写入</button>
+        <button id="pause" type="button" disabled hidden>暂停</button>
+        <button id="resume" class="primary" type="button" disabled hidden>继续</button>
+        <button id="stop" class="danger-btn" type="button" disabled hidden>停止</button>
+        <button id="next-question" class="primary" type="button" hidden>继续下一题</button>
+        <button id="return" type="button" hidden>移回原窗口</button>
+      </div>
+    </footer>
+  </div>
+</body>
+</html>
