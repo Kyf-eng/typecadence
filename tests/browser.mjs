@@ -930,6 +930,157 @@ try {
     await fixture.page.close();
   }));
 
+  await run('blur pause auto-focuses standalone window on resume without manual window focus', async () => {
+    const fixture = await openFixture('blur-autofocus');
+    await command('setPauseOnBlur', { value: true });
+    await startFixture(fixture);
+    const standalone = await tabByUrl(fixture.url);
+    const otherWindow = await worker.evaluate(() => chrome.windows.create({ url: 'about:blank', focused: true }));
+    const paused = await phase('paused', 'reconcile');
+    assert.match(paused.message, /失焦/);
+    await stableKeys(fixture);
+    // Resume directly without manually calling chrome.windows.update(standalone.windowId, { focused: true }).
+    await command('resume');
+    const done = await phase('complete');
+    assert.equal(done.confirmed, PLAN.length);
+    assert.equal(await editor(fixture).inputValue(), `${left}${EXPECTED} after`);
+    await command('setPauseOnBlur', { value: false });
+    await worker.evaluate((id) => chrome.windows.remove(id), otherWindow.id);
+    await assertReleased(fixture);
+    await finishFixture(fixture);
+  });
+
+  await run('canvas caret blink opacity 0 and 1px shift across pause/resume succeed', async () => {
+    const fixture = await openFixture('canvas-blink-shift', {
+      iframe: 'canvas', editable: true, empty: true, blinkCaret: true,
+    });
+    await startFixture(fixture);
+    await wait(120);
+    await command('pause');
+    await phase('paused', 'reconcile');
+    // Shift visual caret by +1px while paused and keep blink opacity 0.
+    await fixture.page.evaluate(() => {
+      const caret = document.getElementById('kix-current-user-cursor-caret');
+      const cursor = caret.parentElement;
+      const match = /translate\((-?\d+(?:\.\d+)?)px,\s*(-?\d+(?:\.\d+)?)px\)/.exec(cursor.style.transform || '');
+      if (match) cursor.style.transform = `translate(${Number(match[1]) + 1}px, ${match[2]}px)`;
+      caret.style.opacity = '0';
+    });
+    await command('resume');
+    const final = await phase('complete');
+    assert.equal(final.confirmed, PLAN.length);
+    assert.equal(await editor(fixture).innerText(), EXPECTED);
+    await assertReleased(fixture);
+    await finishFixture(fixture);
+  });
+
+  await run('local storage persists draft and queue across panel reload while 2-click clearStorage resets all data', async () => {
+    await command('clearStorage');
+    await panel.reload();
+    await panel.waitForSelector('#draft');
+
+    await panel.locator('#mode-queue').click();
+    await panel.locator('#draft').fill('First persisted item');
+    await panel.locator('#queue-add').click();
+    await panel.locator('#draft').fill('Second persisted item');
+    await panel.waitForFunction(async () => {
+      const stored = await chrome.storage.local.get(['typingPanelDraft', 'typingPanelQueue']);
+      return stored.typingPanelDraft?.text === 'Second persisted item' && stored.typingPanelQueue?.items?.length === 2;
+    });
+
+    const sessionLeak = await panel.evaluate(() => chrome.storage.session.get(['typingPanelDraft', 'typingPanelQueue']));
+    assert.equal(sessionLeak.typingPanelDraft, undefined);
+    assert.equal(sessionLeak.typingPanelQueue, undefined);
+
+    await panel.reload();
+    await panel.waitForSelector('#draft');
+    assert.equal(await panel.locator('#draft').inputValue(), 'Second persisted item');
+    assert.equal(await panel.locator('#queue-pills .queue-chip').count(), 2);
+
+    // 2-click clear confirmation must require second click
+    await panel.locator('#clear-draft-btn').click();
+    assert.match(await panel.locator('#clear-draft-btn').textContent(), /确认/);
+    const stillThere = await panel.evaluate(() => chrome.storage.local.get('typingPanelDraft'));
+    assert.equal(stillThere.typingPanelDraft?.text, 'Second persisted item');
+
+    await panel.locator('#clear-draft-btn').click();
+    await panel.waitForFunction(async () => {
+      const stored = await chrome.storage.local.get(['typingPanelDraft', 'typingPanelQueue', 'typingRunCheckpoint']);
+      return !stored.typingPanelDraft && !stored.typingPanelQueue && !stored.typingRunCheckpoint;
+    });
+    assert.equal(await panel.locator('#draft').inputValue(), '');
+    assert.equal(await panel.locator('#mode-single').getAttribute('aria-pressed'), 'true');
+  });
+
+  await run('breakpoint detection and one-click applyBreakpoint conserve full draft with smart quotes and markup', async () => withHeuristic(async () => {
+    await command('clearStorage');
+    const fixture = await openFixture('breakpoint-resume', {
+      iframe: 'canvas', editable: true, brailleParagraphs: true, empty: true, smartQuotes: true,
+    });
+    const rawDraft = 'First sentence with "smart quotes" and spaces. Second [[draft: rough words => clear words]] end.';
+    const existingText = 'First sentence with \u201Csmart quotes\u201D and\u00a0';
+    const expectedSkipChars = 'First sentence with "smart quotes" and '.length;
+
+    await editor(fixture).evaluate((body, prefill) => {
+      const p = document.createElement('p');
+      p.style.margin = '0';
+      const span = document.createElement('span');
+      span.textContent = prefill;
+      p.append(span);
+      body.replaceChildren(p);
+      getSelection().collapse(span.firstChild, prefill.length);
+    }, existingText);
+    await fixture.page.evaluate(() => {
+      const caret = document.getElementById('kix-current-user-cursor-caret');
+      caret.parentElement.style.transform = 'translate(297px, 24px)';
+    });
+
+    await panel.locator('#draft').fill(rawDraft);
+    await panel.waitForFunction(async (expected) => {
+      const stored = await chrome.storage.local.get('typingPanelDraft');
+      return stored.typingPanelDraft?.text === expected;
+    }, rawDraft);
+
+    const fullDraft = await panel.evaluate(async () => (await chrome.storage.local.get('typingPanelDraft')).typingPanelDraft);
+    const checkState = await command('check', {
+      tabId: fixture.tab.id,
+      preferencesReviewed: true,
+      draft: fullDraft,
+    });
+    assert.equal(checkState.phase, 'ready');
+    assert(checkState.breakpoint, JSON.stringify(checkState));
+    assert.equal(checkState.breakpoint.skipChars, expectedSkipChars);
+
+    await panel.locator('#breakpoint-strip').waitFor({ state: 'visible' });
+    await panel.locator('#apply-breakpoint').click();
+    await panel.waitForFunction(() => {
+      const draftEl = document.getElementById('draft');
+      const bpEl = document.getElementById('breakpoint-strip');
+      return draftEl && draftEl.value === 'spaces. Second [[draft: rough words => clear words]] end.' &&
+        bpEl && bpEl.hidden;
+    });
+
+    const slicedDraft = await panel.evaluate(async () => (await chrome.storage.local.get('typingPanelDraft')).typingPanelDraft);
+    const readyState = await command('state');
+    assert.equal(readyState.phase, 'ready');
+    assert.equal(readyState.checkedRevision, slicedDraft.revision);
+
+    await command('start', {
+      tabId: fixture.tab.id,
+      preferencesReviewed: true,
+      draft: slicedDraft,
+    });
+    const done = await phase('complete');
+    assert.equal(done.phase, 'complete');
+    const finalBody = (await editor(fixture).innerText())
+      .replace(/\u00a0/g, ' ')
+      .replace(/[\u201c\u201d]/g, '"');
+    assert.equal(finalBody, 'First sentence with "smart quotes" and spaces. Second clear words end.');
+    await assertReleased(fixture);
+    await command('clearStorage');
+    await finishFixture(fixture);
+  }));
+
   assert.deepEqual(failures, []);
 } finally {
   try {
@@ -1148,7 +1299,7 @@ function fixtureHtml(config) {
     '<div class="kix-page-paginated" style="width:640px;height:330px"></div>';
   return `<!doctype html><html><head><meta charset="utf-8"><title>Local Docs editor fixture</title></head>
     <body><button id="outside">Toolbar</button>${canvas ? '<button id="docs-screenreader-menu">Accessibility</button>' : ''}
-    <div class="kix-appview-editor" style="position:relative">${canvas ? pages + '<div class="kix-appview-clipped-ui-elements-container" style="position:absolute;inset:0"><div class="kix-cursor" style="display:none;transform:translate(24px,24px)"><div id="kix-current-user-cursor-caret"></div></div></div>' : ''}${iframe}</div>
+    <div class="kix-appview-editor" style="position:relative">${canvas ? pages + `<div class="kix-appview-clipped-ui-elements-container" style="position:absolute;inset:0"><div class="kix-cursor" style="display:none;transform:translate(24px,24px)"><div id="kix-current-user-cursor-caret" style="${config.blinkCaret ? 'width:2px;height:18px;opacity:0;' : ''}"></div></div></div>` : ''}${iframe}</div>
     <script>window.outsideClicks = 0; document.querySelector('#outside').onclick = () => { window.outsideClicks++; };</script>
     </body></html>`;
 }

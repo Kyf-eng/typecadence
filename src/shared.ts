@@ -48,6 +48,31 @@ export const EMPTY_DRAFT: Draft = { text: '', revision: '', fixture: false };
 export const PANEL_DRAFT = 'typingPanelDraft';
 export const PANEL_QUEUE = 'typingPanelQueue';
 export const PREFERENCES_REVIEWED = 'typingPreferencesReviewed';
+export const RUN_CHECKPOINT = 'typingRunCheckpoint';
+
+export interface RunCheckpoint {
+  fileId: string;
+  documentTab: string;
+  draftRevision: string;
+  finalText: string;
+  confirmedText: string;
+  confirmedSteps: number;
+  totalSteps: number;
+  updatedAt: string;
+}
+
+export interface BreakpointSuggestion {
+  fileId: string;
+  documentTab: string;
+  draftRevision: string;
+  skipChars: number;
+  remainingChars: number;
+  totalFinalChars: number;
+  alreadyComplete: boolean;
+  matchedCheckpoint: boolean;
+  beforeTail: string;
+  afterHead: string;
+}
 
 export type QueueMode = 'single' | 'queue';
 
@@ -105,6 +130,7 @@ export interface PanelState {
   contextAfter: string;
   promptSnippet: string;
   preferencesReviewed: boolean;
+  breakpoint: BreakpointSuggestion | null;
   diagnostics: Diagnostic[];
 }
 
@@ -114,7 +140,8 @@ export type PanelAction = { type: 'panel'; action: 'state' | 'pause' | 'resume' 
   | { type: 'panel'; action: 'readContext'; tabId: number | null }
   | { type: 'panel'; action: 'setPreferencesReviewed'; value: boolean }
   | { type: 'panel'; action: 'setPauseOnBlur'; value: boolean }
-  | { type: 'panel'; action: 'setRhythmSettings'; settings: Partial<RhythmSettings> };
+  | { type: 'panel'; action: 'setRhythmSettings'; settings: Partial<RhythmSettings> }
+  | { type: 'panel'; action: 'applyBreakpoint' | 'dismissBreakpoint' | 'clearStorage' };
 
 export const PANEL_STATE = 'typingPanelState';
 export const GUARD_PORT = 'typing-page-guard';

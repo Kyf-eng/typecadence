@@ -505,6 +505,39 @@ textarea#draft[aria-invalid="true"] {
   flex-wrap: wrap;
 }
 
+.meta-actions {
+  display: inline-flex;
+  align-items: flex-start;
+  justify-content: flex-end;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.meta-actions:has(.preview-details[open]) {
+  width: 100%;
+  justify-content: space-between;
+}
+.meta-actions:has(.preview-details[open]) .preview-details[open] {
+  width: 100%;
+  flex-basis: 100%;
+}
+
+.danger-text {
+  color: var(--danger);
+}
+.danger-text:enabled:hover {
+  color: var(--danger);
+}
+
+.danger-outline {
+  color: var(--danger);
+  border-color: color-mix(in srgb, var(--danger) 40%, var(--border));
+}
+.danger-outline:enabled:hover {
+  background: var(--danger-bg);
+  border-color: var(--danger);
+  color: var(--danger);
+}
+
 .meta-line {
   margin: 0;
   font-size: 11.5px;
@@ -620,6 +653,80 @@ textarea#draft[aria-invalid="true"] {
   height: 13px;
   border-radius: 1px;
   background: var(--accent);
+}
+
+/* Breakpoint resume card */
+.breakpoint-strip {
+  display: grid;
+  gap: 7px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 40%, var(--border));
+  background: color-mix(in srgb, var(--accent) 7%, var(--surface-elevated));
+}
+.breakpoint-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+.breakpoint-title {
+  font-size: 11.5px;
+  font-weight: 650;
+  color: var(--ink);
+  flex: 1 1 auto;
+  min-width: 0;
+}
+.breakpoint-badge {
+  flex: 0 0 auto;
+  padding: 1px 6px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 620;
+  background: var(--ok-bg);
+  color: var(--ok);
+}
+.breakpoint-preview {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+  min-width: 0;
+  padding: 4px 7px;
+  border-radius: 6px;
+  border: 1px solid var(--border);
+  background: var(--surface);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow: hidden;
+}
+.breakpoint-before {
+  display: flex;
+  justify-content: flex-end;
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  color: var(--muted);
+  -webkit-mask-image: linear-gradient(to right, transparent 0, #000 14px);
+  mask-image: linear-gradient(to right, transparent 0, #000 14px);
+}
+.breakpoint-after {
+  flex: 1 1 0;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--ink);
+}
+.breakpoint-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.breakpoint-btn {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  color: var(--accent);
 }
 
 /* Preferences card / collapsed strip */

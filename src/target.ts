@@ -49,6 +49,7 @@ export function samePage(first: Binding, current: Binding): boolean {
 interface TargetReadOptions {
   injectPageScript?: boolean;
   allowHiddenBeforeFocus?: boolean;
+  allowMinimizedBeforeFocus?: boolean;
   expected?: Binding;
   navigationPending?: () => boolean;
 }
@@ -68,7 +69,9 @@ export async function readTarget(tabId: number, options: TargetReadOptions = {})
 
   const window = await chrome.windows.get(tab.windowId).catch(() => null);
   if (!window || window.type !== 'normal') throw new TypingError('找不到原来的 Chrome 文档窗口。', 'binding');
-  if (window.state === 'minimized') throw new TypingError('文档窗口已最小化。还原窗口后可以继续核对。', 'environment');
+  if (window.state === 'minimized' && !options.allowMinimizedBeforeFocus) {
+    throw new TypingError('文档窗口已最小化。还原窗口后可以继续核对。', 'environment');
+  }
   if (!tab.active || tab.discarded || tab.frozen) {
     throw new TypingError('文档标签页已隐藏或不再是该窗口的活动标签页。', 'environment');
   }
@@ -100,6 +103,7 @@ export class PageGuard {
   get armed() { return this.port !== undefined; }
 
   async arm(binding: Binding, onFault: (error: TypingError) => void) {
+    this.close();
     const port = chrome.tabs.connect(binding.tabId, { name: GUARD_PORT, documentId: binding.documentId });
     this.port = port;
     let armed = false;
@@ -119,10 +123,26 @@ export class PageGuard {
           case 'armed': {
             const state = message.state as PageState;
             const doc = docsLocation(state.url);
-            if (!state.visible || !state.guarded || state.instance !== binding.page.instance ||
+            if (state.instance !== binding.page.instance ||
                 doc?.fileId !== binding.fileId || doc.documentTab !== binding.documentTab ||
-                state.ambiguousTab || state.documentTabMarker !== binding.page.documentTabMarker) {
+                state.documentTabMarker !== binding.page.documentTabMarker) {
+              this.close();
               reject(new TypingError('未能在原文档页面启用防误触保护。', 'binding'));
+              return;
+            }
+            if (state.ambiguousTab) {
+              this.close();
+              reject(new TypingError('暂时无法确认 Docs 当前分頁。请回到正文并重新核对。', 'evidence'));
+              return;
+            }
+            if (!state.visible) {
+              this.close();
+              reject(new TypingError('文档页面当前隐藏。切回文档窗口后可以继续核对。', 'environment'));
+              return;
+            }
+            if (!state.guarded) {
+              this.close();
+              reject(new TypingError('暂时未能启用防误触保护。切回文档窗口后可以重试。', 'environment'));
               return;
             }
             armed = true;
@@ -130,7 +150,12 @@ export class PageGuard {
             break;
           }
           case 'unavailable':
-            reject(new TypingError('未能启用防误触保护。', 'binding'));
+            this.close();
+            if (message?.reason === 'instance') {
+              reject(new TypingError('未能启用防误触保护。', 'binding'));
+            } else {
+              reject(new TypingError('暂时未能启用防误触保护。切回文档窗口后可以重试。', 'environment'));
+            }
             break;
           case 'hidden':
             onFault(new TypingError('文档页面进入隐藏或冻结状态。', 'environment'));
@@ -142,7 +167,12 @@ export class PageGuard {
       });
       port.postMessage({ type: 'arm', instance: binding.page.instance });
     });
-    await withDeadline(ready, 1200, '防误触保护未响应。');
+    try {
+      await withDeadline(ready, 1200, '防误触保护未响应。');
+    } catch (error) {
+      this.close();
+      throw error;
+    }
   }
 
   close() {

@@ -11,6 +11,7 @@ function installPageObserver() {
   const instance = crypto.randomUUID();
   const tabMarkers = new WeakMap<Element, string>();
   let activePort: chrome.runtime.Port | undefined;
+  let activeCleanup: (() => void) | undefined;
 
   function readState(): PageState {
     const primary = document.querySelectorAll('.chapter-item-label-and-buttons-container[aria-selected="true"]');
@@ -37,18 +38,37 @@ function installPageObserver() {
 
   chrome.runtime.onConnect.addListener((port) => {
     if (port.name !== GUARD_PORT || port.sender?.id !== chrome.runtime.id) return;
-    let removeGuard: (() => void) | undefined;
     port.onDisconnect.addListener(() => {
-      removeGuard?.();
-      if (activePort === port) activePort = undefined;
+      if (activePort === port) {
+        activeCleanup?.();
+        activeCleanup = undefined;
+        activePort = undefined;
+      }
     });
     port.onMessage.addListener((message) => {
-      if (message?.type !== 'arm' || message.instance !== instance || activePort || !document.documentElement) {
-        port.postMessage({ type: 'unavailable' });
+      if (message?.type !== 'arm' || message.instance !== instance) {
+        port.postMessage({ type: 'unavailable', reason: 'instance' });
         return;
       }
-      activePort = port;
-      removeGuard = installMask(port);
+      if (!document.documentElement) {
+        port.postMessage({ type: 'unavailable', reason: 'transient' });
+        return;
+      }
+      if (activePort && activePort !== port) {
+        const stale = activePort;
+        activePort = undefined;
+        activeCleanup?.();
+        activeCleanup = undefined;
+        try {
+          stale.disconnect();
+        } catch {
+          // Ignore disconnecting an already closed stale guard port.
+        }
+      }
+      if (activePort !== port) {
+        activePort = port;
+        activeCleanup = installMask(port);
+      }
       port.postMessage({ type: 'armed', state: readState() });
     });
   });

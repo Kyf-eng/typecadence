@@ -725,6 +725,178 @@ export function sameTextPosition(before: string, after: string): boolean {
   return beforeLines.length === afterLines.length && beforeLines.at(-1)?.length === afterLines.at(-1)?.length;
 }
 
+export function parseCanvasPosition(position: string | undefined): { page: number; x: number; y: number } | undefined {
+  if (!position) return undefined;
+  const match = /^(\d+):(-?\d+):(-?\d+)$/.exec(position);
+  if (!match) return undefined;
+  return { page: Number(match[1]), x: Number(match[2]), y: Number(match[3]) };
+}
+
+export function sameCanvasPosition(first: string | undefined, second: string | undefined, tolerancePx = 2): boolean {
+  if (first === second) return true;
+  const a = parseCanvasPosition(first);
+  const b = parseCanvasPosition(second);
+  if (!a || !b) return false;
+  return a.page === b.page && Math.abs(a.x - b.x) <= tolerancePx && Math.abs(a.y - b.y) <= tolerancePx;
+}
+
+export interface BreakpointMatch {
+  skipChars: number;
+  remainingChars: number;
+  totalFinalChars: number;
+  alreadyComplete: boolean;
+  matchedCheckpoint: boolean;
+  beforeTail: string;
+  afterHead: string;
+}
+
+function isBreakpointCharMatch(docChar: string | undefined, draftChar: string | undefined): boolean {
+  if (docChar === draftChar) return true;
+  if (docChar === '\u00a0' && draftChar === ' ') return true;
+  return isSmartQuoteMatch(docChar, draftChar);
+}
+
+function matchesEquivSlice(
+  docText: string,
+  docStart: number,
+  draftText: string,
+  draftStart: number,
+  length: number,
+): boolean {
+  if (docStart < 0 || draftStart < 0 || docStart + length > docText.length || draftStart + length > draftText.length) {
+    return false;
+  }
+  for (let i = 0; i < length; i++) {
+    if (!isBreakpointCharMatch(docText[docStart + i], draftText[draftStart + i])) return false;
+  }
+  return true;
+}
+
+function buildBreakpointMatch(finalText: string, skipChars: number, matchedCheckpoint: boolean): BreakpointMatch {
+  const remainingChars = finalText.length - skipChars;
+  const beforeTail = finalText.slice(Math.max(0, skipChars - 24), skipChars);
+  const afterHead = finalText.slice(skipChars, skipChars + 24);
+  return {
+    skipChars,
+    remainingChars,
+    totalFinalChars: finalText.length,
+    alreadyComplete: remainingChars === 0,
+    matchedCheckpoint,
+    beforeTail,
+    afterHead,
+  };
+}
+
+export function detectDraftBreakpoint(options: {
+  docLeft: string;
+  rawDraft: string;
+  draftMarkup: boolean;
+  checkpoint?: { fileId: string; documentTab: string; confirmedText: string } | null;
+  fileId?: string;
+  documentTab?: string;
+}): BreakpointMatch | null {
+  const docLeft = options.docLeft.replace(/\r\n?/g, '\n');
+  if (!docLeft) return null;
+
+  const inspected = inspectText(options.rawDraft);
+  if (inspected.issue || !inspected.text) return null;
+
+  let finalText: string;
+  if (options.draftMarkup) {
+    const markup = inspectDraftMarkup(inspected.text);
+    if (markup.issue) return null;
+    finalText = markup.preview;
+  } else {
+    finalText = inspected.text;
+  }
+  if (!finalText) return null;
+
+  const cp = options.checkpoint;
+  const sameDocCp = Boolean(
+    cp &&
+    options.fileId &&
+    options.documentTab &&
+    cp.fileId === options.fileId &&
+    cp.documentTab === options.documentTab &&
+    cp.confirmedText.length > 0 &&
+    finalText.startsWith(cp.confirmedText),
+  );
+  const cpLen = sameDocCp ? cp!.confirmedText.length : 0;
+
+  // Case A: Direct prefix-suffix overlap (uncropped readback before caret)
+  for (let k = Math.min(docLeft.length, finalText.length); k >= 1; k--) {
+    if (!matchesEquivSlice(docLeft, docLeft.length - k, finalText, 0, k)) continue;
+    const checkpointEligible = sameDocCp && k >= Math.max(4, Math.min(cpLen, docLeft.length));
+    const fullShortDraft = k === finalText.length && k >= 8;
+    const boundaryOk = k >= 24 || docLeft.length === k || !/[a-zA-Z0-9]/.test(docLeft[docLeft.length - k - 1]!);
+    const longOverlap = k >= 16 && finalText.slice(0, k).replace(/\s+/g, '').length >= 8 && boundaryOk;
+    if (checkpointEligible || fullShortDraft || longOverlap) {
+      return buildBreakpointMatch(finalText, k, sameDocCp && k >= cpLen);
+    }
+  }
+
+  // Case B: Cropped Braille window unique tail match
+  if (docLeft.length >= 24) {
+    const tailLen = Math.min(docLeft.length, 32);
+    const tailSlice = docLeft.slice(docLeft.length - tailLen);
+    if (tailSlice.replace(/\s+/g, '').length >= 16 && finalText.length >= tailLen) {
+      const matches: number[] = [];
+      for (let pos = 0; pos <= finalText.length - tailLen; pos++) {
+        if (matchesEquivSlice(docLeft, docLeft.length - tailLen, finalText, pos, tailLen)) {
+          matches.push(pos);
+          if (matches.length > 1) break;
+        }
+      }
+      if (matches.length === 1) {
+        const matchPos = matches[0]!;
+        const endOffset = matchPos + tailLen;
+        let matchedSpan = tailLen;
+        while (
+          matchedSpan < docLeft.length &&
+          matchedSpan < endOffset &&
+          isBreakpointCharMatch(docLeft[docLeft.length - 1 - matchedSpan], finalText[endOffset - 1 - matchedSpan])
+        ) {
+          matchedSpan++;
+        }
+        if (
+          matchedSpan === docLeft.length ||
+          matchedSpan >= 32 ||
+          (sameDocCp && endOffset === cpLen && matchedSpan >= 24)
+        ) {
+          return buildBreakpointMatch(finalText, endOffset, sameDocCp && endOffset === cpLen);
+        }
+      }
+    }
+  }
+
+  return null;
+}
+
+export function sliceDraftAfterFinalChars(rawDraft: string, skipFinalChars: number, draftMarkup: boolean): string {
+  const { text, issue } = inspectText(rawDraft);
+  if (issue) throw new Error(issue);
+  if (skipFinalChars <= 0) return text;
+  const segments = parseSegments(text, draftMarkup);
+  let remainingToSkip = skipFinalChars;
+  const out: string[] = [];
+  for (const segment of segments) {
+    const segFinal = segment.kind === 'draft' ? segment.finalText : segment.text;
+    if (remainingToSkip === 0) {
+      if (segment.kind === 'draft') {
+        out.push(`[[draft: ${segment.draftText} => ${segment.finalText}]]`);
+      } else {
+        out.push(segment.text);
+      }
+    } else if (remainingToSkip >= segFinal.length) {
+      remainingToSkip -= segFinal.length;
+    } else {
+      out.push(segFinal.slice(remainingToSkip));
+      remainingToSkip = 0;
+    }
+  }
+  return out.join('');
+}
+
 function longestCommonPrefixLength(a: string, b: string): number {
   const limit = Math.min(a.length, b.length);
   let i = 0;

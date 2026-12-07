@@ -1,6 +1,6 @@
 # Privacy Policy / 隐私政策
 
-Last Updated: December 5, 2026
+Last Updated: December 7, 2026
 
 ## English
 
@@ -12,8 +12,8 @@ Last Updated: December 5, 2026
 
 ### 2. Local Browser Storage
 TypeCadence uses Chrome's built-in local storage APIs solely on your device:
-- `chrome.storage.local`: Saves your preferred rhythm engine (`onnx` / `heuristic`), target WPM, task mode, revision intensity, pause-on-blur toggle, and Docs preferences confirmation checkbox.
-- `chrome.storage.session`: Temporarily holds your current draft text, multi-question queue cards, and task run status while your browser session is open. It is cleared automatically when the browser session closes.
+- `chrome.storage.local`: Saves your preferred rhythm engine (`onnx` / `heuristic`), target WPM, task mode, revision intensity, pause-on-blur toggle, and Docs preferences confirmation checkbox, as well as your local draft text, multi-question queue cards, and pause checkpoint metadata so work survives browser restarts (zero cloud sync; one-click clear is available in the side panel).
+- `chrome.storage.session`: Temporarily holds transient task run status and standalone window return metadata while your browser session is open. It is cleared automatically when the browser session closes.
 
 ### 3. Permissions & Google Docs Access
 - **Host Permission (`https://docs.google.com/document/*`)**: Limits extension activation strictly to Google Docs editor pages.
@@ -34,8 +34,8 @@ Questions or issues may be reported through the project's GitHub Issues page.
 
 ### 2. 浏览器本地存储
 本扩展仅在您的本地设备使用 Chrome 内置存储：
-- `chrome.storage.local`：保存您的节奏引擎偏好（ONNX / 启发式规则）、目标 WPM、节奏模式、修订强度、失焦暂停开关与 Docs 偏好确认状态。
-- `chrome.storage.session`：在当前浏览器会话期间暂存草稿文本、多题队列卡片与任务状态，关闭浏览器会话后自动清除。
+- `chrome.storage.local`：保存您的节奏引擎偏好（ONNX / 启发式规则）、目标 WPM、节奏模式、修订强度、失焦暂停开关、Docs 偏好确认状态，以及您的本地草稿文本、多题队列卡片与断点续打元数据，便于关闭或重启浏览器后继续编辑（零云端同步，且可在侧栏一键清空）。
+- `chrome.storage.session`：在当前浏览器会话期间暂存任务运行状态与独立窗口移回记录，关闭浏览器会话后自动清除。
 
 ### 3. 权限与 Google Docs 访问范围
 - **主机权限（`https://docs.google.com/document/*`）**：仅限在 Google Docs 文档编辑页生效，不访问其他任何网站。

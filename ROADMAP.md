@@ -37,3 +37,25 @@
 
 - **MV3 ONNX 接入点**：后续将新增 `OnnxRhythmProvider implements RhythmProvider`，在 MV3 扩展中通过 Offscreen Document 承载 `onnxruntime-web`（WASM / WebGPU）执行 1M 参数节奏模型推理；若推理加载失败或禁用模型，自动回退至 `HeuristicRhythmProvider` 或 `FixedRhythmProvider`。
 - **无扩展 CLI 模式**：核心链路已抽象为 `CdpClient`（`src/debugger.ts`）与 `RunnerHost`（`src/runner.ts`），后续可直接对接 Node/Bun 原生 WebSocket CDP 客户端与 CLI 宿主，脱离扩展外壳运行同一套轨迹编排、节奏调度、批次核对与局部自愈逻辑。
+
+## 跨会话续写与断点续打（Implemented in v0.3.1）
+
+针对「分多天分段写入」与「长时间暂停 / 浏览器重启后从断点续打」场景，已完成两项增强：
+
+1. **草稿与多段队列持久化（`storage.session` → `storage.local`）**：
+   - 将侧栏草稿（`PANEL_DRAFT`）与多题/多段队列（`PANEL_QUEUE`，含 `Q1/Q2/...` 文本、题干摘要与完成状态）以及运行时断点元数据（`RUN_CHECKPOINT`）持久化至 `chrome.storage.local`（含 `storage.session` 一次性平滑迁移）。
+   - 关闭或重启 Chrome 后完整保留未完成队列与已完成标记，同时保持 100% 本地存储、零云端同步，并在写作页与设置页提供带二次确认的一键清空入口。
+2. **跨重启 / 久置一键断点续打**：
+   - 预检或「读回题干」时通过 `detectDraftBreakpoint` 将文档光标前已落地正文（`anchor.left`）与当前草稿做前缀重叠及局部 Braille 唯一尾段比对（兼容 Google Docs 智能引号与 Braille NBSP 等价规则，并结合同文档 `RunCheckpoint` 辅助确认），命中后显示断点位置预览并支持一键 `applyBreakpoint`（通过 `sliceDraftAfterFinalChars` 保留未输入部分的 `[[draft: ... => ...]]` 标记，直接更新草稿并保持就绪态续打）。
+
+## 稳定性修复：窗口失焦暂停与恢复检测失败（Fixed in v0.3.1）
+
+**问题现象**：
+- 窗口失焦后，有时输入过程中会自动暂停。
+- 暂停后点击继续 / 重试经常失败：一方面可能直接无法继续写，另一方面会持续显示检测 / 核对失败；删掉之前内容并刷新 Google Docs 页面重新开始后则恢复正常。
+
+**已落地根因修复与回归测试**：
+1. **恢复前自动聚焦独立文档窗口 + 暂停彻底释放调试会话**：新增 `RunnerHost.focusWindow()` 在手动开始 / 继续前自动还原最小化并聚焦独立文档窗口（后台加载恢复不抢焦点，聚焦过渡期抑制 `onFocusChanged` 误中断）；普通暂停时统一调用 `reader.detach()` 释放 CDP 会话，避免跨焦点切换 `Emulation.setFocusEmulationEnabled` 导致的无障碍树缓存失步。
+2. **`PageGuard` 瞬态不可见降级与端口重连替换**：在 `src/target.ts` 中仅身份不匹配才抛出 `kind: 'binding'`，将瞬态不可见/未就绪降级为可重试的 `environment`（且拒绝/超时立即清理端口），并在 `src/page.ts` 中支持新守卫连接无缝替换尚未完成断开的旧端口。
+3. **保留批内中断自愈与前缀对齐能力**：引入 `PendingBatch.interrupted`，仅在真正的 `binding` 错误、`conversion` 或批外篡改时禁用自愈；失焦/隐藏等瞬态中断后恢复时优先尝试 `tryReconcilePartialPrefix` 对齐已落地前缀，必要时保留单次 `planBatchRecovery` 自愈能力。
+4. **Canvas 光标闪烁读回、`canvasPosition` ±2px 容差与一次性焦点/AX 重同步**：修复 `readLiveEditor` 在 `#kix-current-user-cursor-caret` 闪烁暗态（`opacity: 0`）时误报 `canvasCaret` 的问题并兼容多种隐藏坐标写法；通过 `sameCanvasPosition(..., 2)` 容忍同页 ±2px 显隐像素偏差（保持有字符位移时的严格校验）；新增保守的 `DebuggerSession.resyncFocus()` 仅在恢复首次读回遇到焦点/AX `evidence` 失败时触发一次重同步。

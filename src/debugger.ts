@@ -1,6 +1,6 @@
 import { TypingError } from './shared.ts';
 import { withDeadline } from './target.ts';
-import { keyParameters } from './trajectory.ts';
+import { keyParameters, sameCanvasPosition } from './trajectory.ts';
 import type { BodySnapshot, KeySpec, Step } from './trajectory.ts';
 
 export type CdpDetachListener = (reason?: string) => void;
@@ -164,6 +164,21 @@ export class DebuggerSession {
     }
   }
 
+  async resyncFocus(): Promise<void> {
+    if (!this.attached) return;
+    this.focusEmulation = true;
+    await this.command('Emulation.setFocusEmulationEnabled', { enabled: true });
+    if (this.contextId !== undefined) {
+      await this.command('Runtime.evaluate', {
+        expression: `(${refocusDocsEditorIfIdle.toString()})()`,
+        contextId: this.contextId,
+        returnByValue: true,
+      }).catch(() => undefined);
+    }
+    await this.command('Accessibility.disable').catch(() => undefined);
+    await this.command('Accessibility.enable').catch(() => undefined);
+  }
+
   async detach() {
     if (!this.attached) {
       this.heldKeys.clear();
@@ -199,7 +214,8 @@ export class DebuggerSession {
       if (!ax || typeof editorNode !== 'number') throw new TypingError('Chrome 未提供正文编辑框的无障碍节点。', 'evidence');
       verifyAX(ax, first);
       const last = parseRead(await this.command<RemoteResult>('Runtime.callFunctionOn', options));
-      if (first.text !== last.text || first.caret !== last.caret || first.canvasPosition !== last.canvasPosition ||
+      if (first.text !== last.text || first.caret !== last.caret ||
+          !sameCanvasPosition(first.canvasPosition, last.canvasPosition, 2) ||
           first.paragraphAXText !== last.paragraphAXText) {
         throw new TypingError('本次读取期间正文或光标发生了变化。', 'evidence');
       }
@@ -332,6 +348,36 @@ function findFocusedEditor(): HTMLElement | null {
   return editor.contains(active) ? active as HTMLElement : null;
 }
 
+function refocusDocsEditorIfIdle(): boolean {
+  const editor = document.querySelector('.kix-appview-editor');
+  if (!editor) return false;
+  const modal = Array.from(document.querySelectorAll('[role="dialog"],[aria-modal="true"]')).some((element) => {
+    const styles = getComputedStyle(element);
+    const rect = element.getBoundingClientRect();
+    return styles.visibility === 'visible' && styles.display !== 'none' && styles.opacity !== '0' &&
+      rect.width > 0 && rect.height > 0;
+  });
+  if (modal) return false;
+  const active = document.activeElement;
+  if (active !== null && active !== document.body && active !== document.documentElement &&
+      !active.matches('iframe.docs-texteventtarget-iframe')) {
+    return false;
+  }
+  const frame = document.querySelector<HTMLIFrameElement>('iframe.docs-texteventtarget-iframe');
+  if (!frame) return false;
+  if (active !== frame) frame.focus({ preventScroll: true });
+  const doc = frame.contentDocument;
+  if (!doc) return true;
+  const innerActive = doc.activeElement;
+  if (innerActive && innerActive !== doc.body && innerActive !== doc.documentElement) {
+    return true;
+  }
+  const target = doc.body?.querySelector<HTMLElement>(':scope > [contenteditable="true"], :scope > textarea') ??
+    (doc.body?.isContentEditable ? doc.body : null);
+  target?.focus({ preventScroll: true });
+  return true;
+}
+
 function readLiveEditor(this: HTMLElement): LiveRead | LiveReadProblem {
   const owner = this.ownerDocument;
   const frame = owner.defaultView?.frameElement;
@@ -375,16 +421,26 @@ function readLiveEditor(this: HTMLElement): LiveRead | LiveReadProblem {
     const rect = localCaret.getBoundingClientRect();
     let left = rect.left;
     let top = rect.top;
-    if (!visible(localCaret)) {
-      // Docs hides its caret while browser UI has focus, but keeps the local cursor in this positioned overlay.
-      const cursor = localCaret.parentElement;
+    const caretStyle = topDocument.defaultView?.getComputedStyle(localCaret);
+    const cursor = localCaret.parentElement;
+    const cursorStyle = cursor ? topDocument.defaultView?.getComputedStyle(cursor) : undefined;
+    const laidOut = caretStyle?.display !== 'none' && cursorStyle?.display !== 'none' &&
+      rect.width > 0 && rect.height > 0;
+    if (!laidOut) {
+      // Docs hides its caret with display:none while browser UI has focus, keeping its coordinates on .kix-cursor.
       const overlay = cursor?.parentElement;
-      const translation = /^translate\((-?\d+(?:\.\d+)?)px,\s*(-?\d+(?:\.\d+)?)px\)$/.exec(cursor?.style.transform ?? '');
+      const transform = cursor?.style.transform ?? '';
+      const translation = /^translate\((-?\d+(?:\.\d+)?)(?:px)?,\s*(-?\d+(?:\.\d+)?)(?:px)?\)$/.exec(transform)
+        ?? /^translate3d\((-?\d+(?:\.\d+)?)(?:px)?,\s*(-?\d+(?:\.\d+)?)(?:px)?,\s*0(?:px)?\)$/.exec(transform);
+      const leftPx = /^(-?\d+(?:\.\d+)?)px$/.exec(cursor?.style.left ?? '');
+      const topPx = /^(-?\d+(?:\.\d+)?)px$/.exec(cursor?.style.top ?? '');
       if (!cursor?.matches('.kix-cursor') || !overlay?.matches('.kix-appview-clipped-ui-elements-container') ||
-          !translation || cursor.style.display !== 'none') return { problem: 'canvasCaret' };
+          cursorStyle?.display !== 'none' || (!translation && !(leftPx && topPx))) {
+        return { problem: 'canvasCaret' };
+      }
       const origin = overlay.getBoundingClientRect();
-      left = origin.left + Number(translation[1]);
-      top = origin.top + Number(translation[2]);
+      left = origin.left + Number(translation ? translation[1] : leftPx![1]);
+      top = origin.top + Number(translation ? translation[2] : topPx![1]);
     }
     const viewport = topDocument.defaultView;
     if (left < 0 || top < 0 || left >= (viewport?.innerWidth ?? 0) || top >= (viewport?.innerHeight ?? 0)) return { problem: 'canvasCaret' };

@@ -2,9 +2,10 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import { docsLocation } from '../src/shared.ts';
 import {
-  anchorAt, batchLowWatermark, compilePlan, compileText, describeDifference, EXPECTED,
+  anchorAt, batchLowWatermark, compilePlan, compileText, describeDifference, detectDraftBreakpoint, EXPECTED,
   extractBatchActualSlice, inspectDraftMarkup, inspectText, isSmartQuoteMatch, keyParameters, matchesBody, matchWindow,
-  PLAN, planBatchRecovery, PRINTABLE_ASCII, REVISION_PRESETS, sameTextPosition, splitBatches, verifyFinalConservation,
+  parseCanvasPosition, PLAN, planBatchRecovery, PRINTABLE_ASCII, REVISION_PRESETS, sameCanvasPosition, sameTextPosition,
+  sliceDraftAfterFinalChars, splitBatches, verifyFinalConservation,
 } from '../src/trajectory.ts';
 
 test('the fixed plan corrects Tesr, inserts Enter and retypes the full prefix one key at a time', () => {
@@ -403,4 +404,113 @@ test('inspectDraftMarkup validates draft segments and generates final preview te
 
   const emptySide = inspectDraftMarkup('[[draft:  => c]]');
   assert.match(emptySide.issue, /不能为空/);
+});
+
+test('sameCanvasPosition compares page strictly and tolerates <= 2px drift by default', () => {
+  assert.equal(parseCanvasPosition('2:140:260')?.page, 2);
+  assert.equal(parseCanvasPosition('bad'), undefined);
+  assert.equal(sameCanvasPosition(undefined, undefined), true);
+  assert.equal(sameCanvasPosition(undefined, '0:24:24'), false);
+  assert.equal(sameCanvasPosition('0:24:24', '0:26:22'), true);
+  assert.equal(sameCanvasPosition('0:24:24', '0:27:24'), false);
+  assert.equal(sameCanvasPosition('0:24:24', '1:24:24'), false);
+});
+
+test('detectDraftBreakpoint matches uncropped, smart-quote/NBSP, checkpoint-assisted, and cropped unique tails', () => {
+  const fullDraft = 'Prompt line?\n' +
+    'Actually starts here with "smart quotes" and clear phrasing. ' +
+    'Then [[draft: rough middle => polished middle]] continues smoothly into the final sentence.';
+  const finalPreview = inspectDraftMarkup(fullDraft).preview;
+  assert(!finalPreview.includes('[[draft:'));
+
+  // 1. Uncropped prefix with preceding prompt text, curly quotes, and trailing Braille NBSP
+  const prefixLen = 'Prompt line?\nActually starts here with "smart quotes" and '.length;
+  const docLeft = 'Question 1 header\nPrompt line?\nActually starts here with \u201Csmart quotes\u201D and\u00a0';
+  const match = detectDraftBreakpoint({
+    docLeft,
+    rawDraft: fullDraft,
+    draftMarkup: true,
+    fileId: 'doc-1',
+    documentTab: 't.0',
+  });
+  assert(match);
+  assert.equal(match.skipChars, prefixLen);
+  assert.equal(match.remainingChars, finalPreview.length - prefixLen);
+  assert.equal(match.alreadyComplete, false);
+  assert.equal(match.matchedCheckpoint, false);
+
+  // 2. Checkpoint enables short match on matching fileId/documentTab, ignored on different doc
+  const shortDraft = 'Short answer text.';
+  const shortCp = { fileId: 'doc-1', documentTab: 't.0', confirmedText: 'Short ' };
+  const cpMatch = detectDraftBreakpoint({
+    docLeft: 'Heading\nShort ',
+    rawDraft: shortDraft,
+    draftMarkup: true,
+    checkpoint: shortCp,
+    fileId: 'doc-1',
+    documentTab: 't.0',
+  });
+  assert(cpMatch);
+  assert.equal(cpMatch.skipChars, 6);
+  assert.equal(cpMatch.matchedCheckpoint, true);
+
+  const wrongDoc = detectDraftBreakpoint({
+    docLeft: 'Heading\nShort ',
+    rawDraft: shortDraft,
+    draftMarkup: true,
+    checkpoint: shortCp,
+    fileId: 'doc-other',
+    documentTab: 't.0',
+  });
+  assert.equal(wrongDoc, null);
+
+  // 3. Cropped Braille window unique tail match
+  const longEssay = 'Introductory paragraph explaining the background in detail. ' +
+    'Second unique section covering thermal equilibrium and radiative balance across continents. ' +
+    'Final concluding remarks for the reader.';
+  const cutAt = 'Introductory paragraph explaining the background in detail. Second unique section covering thermal equilibrium '.length;
+  const croppedDocLeft = longEssay.slice(20, cutAt);
+  const croppedMatch = detectDraftBreakpoint({
+    docLeft: croppedDocLeft,
+    rawDraft: longEssay,
+    draftMarkup: true,
+  });
+  assert(croppedMatch);
+  assert.equal(croppedMatch.skipChars, cutAt);
+
+  // 4. Ambiguous repeated pattern in cropped readback safely returns null
+  const repeated = 'Introductory sentence here. ' + 'Alpha bravo charlie delta echo. '.repeat(3);
+  assert.equal(detectDraftBreakpoint({
+    docLeft: 'Alpha bravo charlie delta echo. ',
+    rawDraft: repeated,
+    draftMarkup: true,
+  }), null);
+
+  // 5. Already complete draft sets alreadyComplete = true
+  const doneMatch = detectDraftBreakpoint({
+    docLeft: 'Title\n' + shortDraft,
+    rawDraft: shortDraft,
+    draftMarkup: true,
+  });
+  assert(doneMatch);
+  assert.equal(doneMatch.alreadyComplete, true);
+  assert.equal(doneMatch.remainingChars, 0);
+});
+
+test('sliceDraftAfterFinalChars preserves [[draft: ... => ...]] markup after breakpoint and conserves final preview', () => {
+  const raw = 'First [[draft: old => new]] middle [[draft: rough => final]] tail.';
+  const fullPreview = inspectDraftMarkup(raw).preview; // "First new middle final tail."
+
+  // Slice strictly before second draft segment
+  const beforeSecond = sliceDraftAfterFinalChars(raw, 'First new '.length, true);
+  assert.equal(beforeSecond, 'middle [[draft: rough => final]] tail.');
+  assert.equal(inspectDraftMarkup(beforeSecond).preview, fullPreview.slice('First new '.length));
+
+  // Slice inside first draft final text
+  const insideFirst = sliceDraftAfterFinalChars(raw, 'First n'.length, true);
+  assert.equal(insideFirst, 'ew middle [[draft: rough => final]] tail.');
+  assert.equal(inspectDraftMarkup(insideFirst).preview, fullPreview.slice('First n'.length));
+
+  // Slice to completion returns empty string
+  assert.equal(sliceDraftAfterFinalChars(raw, fullPreview.length, true), '');
 });

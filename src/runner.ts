@@ -12,6 +12,7 @@ import {
   keyParameters,
   matchWindow,
   planBatchRecovery,
+  sameCanvasPosition,
   sameTextPosition,
   splitBatches,
   verifyFinalConservation,
@@ -44,6 +45,12 @@ export interface RunnerHost {
   ): Promise<TargetSnapshot>;
   armGuard(binding: Binding, onFault: (error: TypingError) => void): Promise<void>;
   closeGuard(): void;
+  focusWindow?(options: {
+    binding: Binding;
+    requireFocus: boolean;
+    navigationPending: () => boolean;
+    signal?: AbortSignal;
+  }): Promise<void>;
   moveToWindow(options: {
     binding: Binding;
     existingWindow?: WindowReturn;
@@ -61,6 +68,7 @@ export interface RunOptions {
   navigationPending: () => boolean;
   publish: (change: Partial<PanelState>) => void;
   rememberWindow: (record?: WindowReturn) => void;
+  onProgress?: (progress: { confirmed: number; confirmedText: string; total: number; done: boolean }) => void;
   finished: () => void;
   host?: RunnerHost;
   rhythm?: RhythmProvider;
@@ -73,6 +81,7 @@ interface PendingBatch {
   mayRetry: boolean;
   retried: boolean;
   partialDispatch: boolean;
+  interrupted: boolean;
 }
 
 interface TimelineEvent {
@@ -96,7 +105,8 @@ const interrupted = new TypingError('Chrome 调试器已断开。请回到文档
 
 function sameSnapshot(first: BodySnapshot, current: BodySnapshot) {
   return current.editorNode === first.editorNode && current.text === first.text && current.caret === first.caret &&
-    current.canvasPosition === first.canvasPosition && current.brailleParagraphs === first.brailleParagraphs;
+    sameCanvasPosition(first.canvasPosition, current.canvasPosition, 2) &&
+    current.brailleParagraphs === first.brailleParagraphs;
 }
 
 export class ExtensionRunnerHost implements RunnerHost {
@@ -124,6 +134,53 @@ export class ExtensionRunnerHost implements RunnerHost {
 
   closeGuard(): void {
     this.guard.close();
+  }
+
+  async focusWindow(options: {
+    binding: Binding;
+    requireFocus: boolean;
+    navigationPending: () => boolean;
+    signal?: AbortSignal;
+  }): Promise<void> {
+    const { binding, requireFocus, navigationPending, signal } = options;
+    const current = await readTarget(binding.tabId, {
+      expected: binding,
+      allowHiddenBeforeFocus: true,
+      allowMinimizedBeforeFocus: true,
+      navigationPending,
+    });
+    if (current.binding.windowId !== binding.windowId || !samePage(binding, current.binding)) throw moved;
+
+    const needsRestore = current.window.state === 'minimized';
+    const needsFocus = needsRestore || !current.binding.page.visible || !current.window.focused;
+    if (!needsFocus) return;
+
+    await chrome.windows.update(
+      binding.windowId,
+      needsRestore ? { state: 'normal', focused: true } : { focused: true },
+    ).catch(() => undefined);
+
+    const deadline = performance.now() + 1200;
+    while (performance.now() < deadline) {
+      signal?.throwIfAborted();
+      const poll = await readTarget(binding.tabId, {
+        expected: binding,
+        allowHiddenBeforeFocus: true,
+        allowMinimizedBeforeFocus: true,
+        navigationPending,
+      });
+      if (poll.binding.windowId !== binding.windowId || !samePage(binding, poll.binding)) throw moved;
+      if (poll.window.state !== 'minimized' && poll.binding.page.visible && (!requireFocus || poll.window.focused)) {
+        await wait(80, signal);
+        return;
+      }
+      await wait(60, signal);
+    }
+
+    throw new TypingError(
+      requireFocus ? '文档窗口已失焦。切回窗口后可以继续核对。' : '文档页面当前隐藏。切回文档窗口后可以继续核对。',
+      'environment',
+    );
   }
 
   async moveToWindow(options: {
@@ -209,6 +266,7 @@ export class TypingRun {
   private stage: Diagnostic['stage'] = '准备';
   private diagnostics: Diagnostic[] = [];
   moving = false;
+  focusing = false;
 
   constructor(options: RunOptions) {
     this.options = options;
@@ -240,8 +298,16 @@ export class TypingRun {
 
   interrupt(error: TypingError) {
     if (this.stopRequested) return;
-    if (this.pending) this.pending.mayRetry = false;
-    if (error.kind === 'binding') this.invalid = true;
+    if (error.kind === 'binding') {
+      this.invalid = true;
+      if (this.pending) {
+        this.pending.mayRetry = false;
+        this.pending.partialDispatch = false;
+        this.pending.interrupted = false;
+      }
+    } else if (this.active && this.pending && !this.pending.retried) {
+      this.pending.interrupted = true;
+    }
     if (!this.active) {
       if (this.invalid) {
         void this.reader.detach().catch(() => undefined);
@@ -307,15 +373,29 @@ export class TypingRun {
     void this.perform();
   }
 
+  private reportProgress(done = false) {
+    const confirmedText = this.confirmed > 0
+      ? (this.plan.steps[this.confirmed - 1]?.after ?? this.plan.text)
+      : '';
+    this.options.onProgress?.({
+      confirmed: this.confirmed,
+      confirmedText,
+      total: this.plan.steps.length,
+      done,
+    });
+  }
+
   private async perform() {
+    let shouldFocusWindow = true;
     try {
       for (;;) {
         try {
-          await this.advance();
+          await this.advance(shouldFocusWindow);
           break;
         } catch (problem) {
-          if (this.pending) this.pending.mayRetry = false;
           if ((this.fault ?? problem) !== loadingDocument || this.stopRequested || this.invalid) throw problem;
+          if (this.pending && !this.pending.retried) this.pending.interrupted = true;
+          shouldFocusWindow = false;
           this.record('暂停等待加载');
           this.host.closeGuard();
           this.fault = undefined;
@@ -331,6 +411,7 @@ export class TypingRun {
           }
         }
       }
+      this.reportProgress(true);
       this.record('正文最终核对通过', this.usedCroppedReadback ? '包含唯一重叠的局部读回' : '正文完整读回');
       await this.end('complete', this.usedCroppedReadback
         ? '逐键核对已完成。部分正文通过相邻可读片段的唯一重叠确认。'
@@ -346,8 +427,7 @@ export class TypingRun {
         else await this.end('blocked', error.message, error.kind === 'evidence');
       } else {
         if (error.kind === 'binding') this.invalid = true;
-        if (this.invalid || this.stopRequested) await this.reader.detach().catch(() => undefined);
-        else await this.reader.relaxFocus().catch(() => this.reader.detach().catch(() => undefined));
+        await this.reader.detach().catch(() => undefined);
         this.active = false;
         if (this.stopRequested) await this.end('stopped', this.stopMessage());
         else this.publishPause(this.fault ?? error);
@@ -371,14 +451,28 @@ export class TypingRun {
     throw new TypingError('页面加载或读回仍未稳定。稳定后可继续核对。', 'environment');
   }
 
-  private async advance() {
+  private async advance(shouldFocusWindow = true) {
+    const resuming = this.opened;
     this.stage = this.pending ? '确认中' : this.opened ? '派发前' : '准备';
     if (!this.placed) {
       await this.moveToWindow();
       this.placed = true;
       this.record('绑定原文档与分頁');
     }
-    await this.verifyPage(false, true);
+    if (shouldFocusWindow && this.host.focusWindow) {
+      this.focusing = true;
+      try {
+        await this.host.focusWindow({
+          binding: this.binding,
+          requireFocus: this.options.pauseOnBlur(),
+          navigationPending: this.options.navigationPending,
+          signal: this.controller.signal,
+        });
+      } finally {
+        this.focusing = false;
+      }
+    }
+    await this.verifyPage(false, !this.options.pauseOnBlur());
     await this.host.armGuard(this.binding, (error) => this.interrupt(error));
     this.checkpoint();
     await this.reader.enable();
@@ -389,8 +483,24 @@ export class TypingRun {
     }
     this.checkpoint();
 
-    if (this.pending) await this.confirm(this.pending);
-    else await retryEvidence(() => this.verifyBody(this.plan.steps[this.confirmed]?.before ?? this.plan.text), this.controller.signal);
+    if (this.pending) {
+      await this.confirm(this.pending, resuming);
+    } else {
+      const readInitialBody = () => this.verifyBody(this.plan.steps[this.confirmed]?.before ?? this.plan.text);
+      let resynced = false;
+      await retryEvidence(async () => {
+        try {
+          return await readInitialBody();
+        } catch (error) {
+          if (resuming && !resynced && error instanceof TypingError && error.kind === 'evidence') {
+            resynced = true;
+            await this.reader.resyncFocus().catch(() => undefined);
+            this.record('重新同步编辑器焦点与无障碍树');
+          }
+          throw error;
+        }
+      }, this.controller.signal);
+    }
     this.opened = true;
     this.options.publish({ phase: 'running', message: runningMessage });
 
@@ -413,7 +523,15 @@ export class TypingRun {
       }
       const before = await retryEvidence(() => this.verifyBody(batch.before), this.controller.signal);
       const lowWatermark = batchLowWatermark(this.anchor, batch.before, batch.steps);
-      const pending: PendingBatch = { batch, lowWatermark, before, mayRetry: false, retried: false, partialDispatch: false };
+      const pending: PendingBatch = {
+        batch,
+        lowWatermark,
+        before,
+        mayRetry: false,
+        retried: false,
+        partialDispatch: false,
+        interrupted: false,
+      };
       this.pending = pending;
       this.stage = '确认中';
 
@@ -450,19 +568,21 @@ export class TypingRun {
             after: partialSteps.at(-1)!.after,
           };
           pending.lowWatermark = batchLowWatermark(this.anchor, batch.before, partialSteps);
-          pending.mayRetry = false;
+          pending.mayRetry = !pending.retried;
           pending.partialDispatch = true;
+          pending.interrupted = true;
         } else {
-          pending.mayRetry = false;
-          pending.partialDispatch = disconnected || acknowledgedCount < batch.steps.length;
+          pending.mayRetry = !pending.retried;
+          pending.partialDispatch = true;
+          pending.interrupted = true;
         }
         throw error;
       }
 
       lastKeyDownTime = dispatchLastKeyDownAt;
-      this.checkpoint();
       pending.mayRetry = true;
-      await this.confirm(pending);
+      this.checkpoint();
+      await this.confirm(pending, false);
     }
     this.stage = '完成核对';
     await wait(180, this.controller.signal);
@@ -596,7 +716,7 @@ export class TypingRun {
       throw new TypingError(describeDifference(current, this.anchor, inserted) ??
         '正文读回不足，或光标及相邻正文与预期不同。需要可唯一核对的相邻正文。', 'evidence');
     }
-    if (current.canvasPosition !== this.canvasPosition) {
+    if (!sameCanvasPosition(this.canvasPosition, current.canvasPosition, 2)) {
       throw new TypingError('光标的页面位置与确认时不同。请回到原插入位置。', 'evidence');
     }
     this.rememberRead(range, inserted);
@@ -677,9 +797,11 @@ export class TypingRun {
       const range = matchWindow(snapshot, this.anchor, candidateInserted, this.readWindow, batch.before, candidateLow);
       if (!range) continue;
       const allowSameCanvasPosition = m === 0 || sameTextPosition(batch.before, candidateInserted);
-      const visualCaretOk = this.canvasPosition === undefined
-        ? snapshot.canvasPosition === undefined
-        : snapshot.canvasPosition !== undefined && (allowSameCanvasPosition || snapshot.canvasPosition !== this.canvasPosition);
+      const visualCaretOk = allowSameCanvasPosition
+        ? sameCanvasPosition(this.canvasPosition, snapshot.canvasPosition, 2)
+        : (this.canvasPosition === undefined
+            ? snapshot.canvasPosition === undefined
+            : snapshot.canvasPosition !== undefined && snapshot.canvasPosition !== this.canvasPosition);
       if (!visualCaretOk) continue;
 
       const previousPage = this.canvasPosition?.split(':')[0];
@@ -688,6 +810,7 @@ export class TypingRun {
       this.confirmed += m;
       this.sent = this.confirmed;
       this.rememberRead(range, candidateInserted);
+      this.reportProgress(false);
       this.options.publish({ sent: this.sent, confirmed: this.confirmed, message: runningMessage });
       this.record('部分派发已对齐', `已确认 ${m} / ${batch.steps.length} 键`);
       if (previousPage !== snapshot.canvasPosition?.split(':')[0]) {
@@ -698,10 +821,16 @@ export class TypingRun {
     return false;
   }
 
-  private async confirm(pending: PendingBatch) {
-    const unconfirmed = await this.pollConfirmation(pending);
+  private async confirm(pending: PendingBatch, allowResync = false) {
+    const unconfirmed = await this.pollConfirmation(pending, allowResync);
     if (!unconfirmed) return;
-    if ((!pending.mayRetry && !pending.partialDispatch) || !unconfirmed.snapshot || unconfirmed.error?.kind === 'conversion') {
+    if (!unconfirmed.snapshot || unconfirmed.error?.kind === 'conversion') {
+      pending.mayRetry = false;
+      pending.partialDispatch = false;
+      pending.interrupted = false;
+      throw this.confirmationError(pending, unconfirmed);
+    }
+    if (!pending.mayRetry && !pending.partialDispatch && !pending.interrupted) {
       throw this.confirmationError(pending, unconfirmed);
     }
 
@@ -715,7 +844,13 @@ export class TypingRun {
         this.options.publish({ message: runningMessage });
         return;
       }
-      if ((!pending.mayRetry && !pending.partialDispatch) || !read.snapshot || read.error?.kind === 'conversion') {
+      if (!read.snapshot || read.error?.kind === 'conversion') {
+        pending.mayRetry = false;
+        pending.partialDispatch = false;
+        pending.interrupted = false;
+        throw this.confirmationError(pending, read);
+      }
+      if (!pending.mayRetry && !pending.partialDispatch && !pending.interrupted) {
         throw this.confirmationError(pending, read);
       }
       if (sameSnapshot(stableSnapshot, read.snapshot)) {
@@ -729,9 +864,13 @@ export class TypingRun {
       throw this.confirmationError(pending, { snapshot: stableSnapshot });
     }
 
-    if (pending.partialDispatch) {
+    if (pending.partialDispatch || pending.interrupted) {
       if (this.tryReconcilePartialPrefix(pending, stableSnapshot)) return;
-      throw this.confirmationError(pending, { snapshot: stableSnapshot });
+      if (!pending.mayRetry || pending.retried) {
+        pending.partialDispatch = false;
+        pending.interrupted = false;
+        throw this.confirmationError(pending, { snapshot: stableSnapshot });
+      }
     }
 
     const { batch, lowWatermark } = pending;
@@ -743,6 +882,9 @@ export class TypingRun {
       this.readWindow,
     );
     if (!extracted) {
+      pending.mayRetry = false;
+      pending.partialDispatch = false;
+      pending.interrupted = false;
       throw this.confirmationError(pending, { snapshot: stableSnapshot });
     }
 
@@ -756,6 +898,9 @@ export class TypingRun {
       braille: stableSnapshot.brailleParagraphs === true,
     });
     if (plan.kind === 'reconcile') {
+      pending.mayRetry = false;
+      pending.partialDispatch = false;
+      pending.interrupted = false;
       throw this.confirmationError(pending, { snapshot: stableSnapshot });
     }
 
@@ -770,6 +915,8 @@ export class TypingRun {
 
     this.checkpoint();
     pending.mayRetry = false;
+    pending.partialDispatch = false;
+    pending.interrupted = false;
     pending.retried = true;
     this.retries++;
     this.options.publish({ retries: this.retries, message: '已核对批内偏差。正在局部自愈并读回。' });
@@ -788,19 +935,28 @@ export class TypingRun {
       recoverySteps.map((step) => ({ ikiMs: step.ikiMs, dwellMs: step.dwellMs })),
     );
 
-    const retryFailure = await this.pollConfirmation(pending);
+    const retryFailure = await this.pollConfirmation(pending, false);
     if (retryFailure) throw this.confirmationError(pending, retryFailure);
     this.options.publish({ message: runningMessage });
   }
 
-  private async pollConfirmation(pending: PendingBatch) {
+  private async pollConfirmation(pending: PendingBatch, allowResync = false) {
     const until = performance.now() + 1050;
     let last: UnconfirmedRead | null;
+    let resynced = false;
+    let justResynced = false;
     do {
+      justResynced = false;
       last = await this.readPending(pending);
       if (!last) return null;
+      if (allowResync && !resynced && !last.snapshot && last.error?.kind === 'evidence') {
+        resynced = true;
+        justResynced = true;
+        await this.reader.resyncFocus().catch(() => undefined);
+        this.record('重新同步编辑器焦点与无障碍树');
+      }
       await wait(85, this.controller.signal);
-    } while (performance.now() < until);
+    } while (justResynced || performance.now() < until);
     return last;
   }
 
@@ -825,6 +981,7 @@ export class TypingRun {
       this.pending = undefined;
       this.confirmed += batch.steps.length;
       this.rememberRead(range, batch.after);
+      this.reportProgress(false);
       this.options.publish({ confirmed: this.confirmed });
       if (pending.retried) {
         this.record(
@@ -837,9 +994,11 @@ export class TypingRun {
       }
       return null;
     }
-    if (!current || readError?.kind === 'conversion' ||
-        extractBatchActualSlice(current, this.anchor, batch.before, lowWatermark, this.readWindow) === undefined) {
+    if (readError?.kind === 'conversion' ||
+        (current && extractBatchActualSlice(current, this.anchor, batch.before, lowWatermark, this.readWindow) === undefined)) {
       pending.mayRetry = false;
+      pending.partialDispatch = false;
+      pending.interrupted = false;
     }
     return { snapshot: current, error: readError };
   }

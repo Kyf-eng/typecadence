@@ -1,8 +1,9 @@
 # Chrome Web Store & Microsoft Edge Add-ons 上架提交材料
 
-本文档包含 **TypeCadence v0.3.0** 上架 **Chrome Web Store** 与 **Microsoft Edge Add-ons** 所需的全部英文审核答复模板、双语元数据、隐私表填写清单与 45 秒审核演示视频分镜脚本。
+本文档包含 **TypeCadence v0.3.1** 上架 **Chrome Web Store** 与 **Microsoft Edge Add-ons** 所需的全部英文审核答复模板、双语元数据、隐私表填写清单与 45 秒审核演示视频分镜脚本。
 
-> **提审包装包位置**：运行 `npm run package` 后直接上传 `release/typecadence-v0.3.0-chrome-mv3.zip`（ZIP 根目录直接为 `manifest.json`）。
+> **Chrome Web Store 商店地址**：https://chromewebstore.google.com/detail/typecadence/ojcfhiapjnpgaimohpgeaeabmpopkode  
+> **提审包装包位置**：运行 `npm run package` 后直接上传 `release/typecadence-v0.3.1-chrome-mv3.zip`（ZIP 根目录直接为 `manifest.json`）。
 
 ---
 
@@ -36,7 +37,7 @@ KEY CAPABILITIES
 
 PRIVACY BY DESIGN
 • 100% local inference — zero remote servers, zero analytics, zero telemetry, and zero document uploads.
-• All drafts and preferences stay strictly inside Chrome's local/session storage on your device.
+• All drafts, multi-question queues, pause checkpoints, and preferences stay strictly inside Chrome's local storage on your device (zero cloud sync, with one-click clearing).
 ```
 
 - **中文**：
@@ -86,7 +87,7 @@ Provides the primary user interface (`sidepanel.html`), allowing the user to com
 
 ### 4) `storage`
 ```text
-Used strictly on-device (`chrome.storage.local` and `chrome.storage.session`) to persist user preferences (rhythm engine selection, target WPM, task mode, revision intensity, pause-on-blur toggle, and Docs preferences confirmation) and temporarily hold the in-progress draft and multi-question queue during the browser session. No data leaves the browser.
+Used strictly on-device (`chrome.storage.local` and `chrome.storage.session`) to persist user preferences (rhythm engine selection, target WPM, task mode, revision intensity, pause-on-blur toggle, and Docs preferences confirmation), local drafts, multi-question queue cards, and pause checkpoints across browser restarts, while holding transient run state during the active browser session. No data leaves the browser or syncs to the cloud.
 ```
 
 ### 5) `scripting`
@@ -139,5 +140,5 @@ Restricts the extension exclusively to Google Docs document editing URLs (`/docu
 ## 5. Microsoft Edge Add-ons 同步提审提示
 
 - **免费注册**：Microsoft Partner Center 的 Edge Add-ons 开发者账号**无需支付 $5 注册费**（Chrome Web Store 需一次性 $5 美元开发者注册费）。
-- **直接复用同一产物**：`release/typecadence-v0.3.0-chrome-mv3.zip` 可**原封不动**直接上传至 Edge Add-ons（Manifest V3 + `sidePanel` + `offscreen` + `debugger` 在 Edge Chromium 内核上完全兼容）。
+- **直接复用同一产物**：`release/typecadence-v0.3.1-chrome-mv3.zip` 可**原封不动**直接上传至 Edge Add-ons（Manifest V3 + `sidePanel` + `offscreen` + `debugger` 在 Edge Chromium 内核上完全兼容）。
 - **审核说明**：可直接复用本文档第 1–4 节的英文介绍、权限答复模板与同一段 YouTube Unlisted 演示视频。

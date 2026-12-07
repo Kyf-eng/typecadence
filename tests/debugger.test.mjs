@@ -29,6 +29,7 @@ function createMockCdpClient(initialText = 'Hello', initialCaret = 5, options = 
       switch (method) {
         case 'Emulation.setFocusEmulationEnabled':
         case 'Accessibility.enable':
+        case 'Accessibility.disable':
         case 'Runtime.releaseObjectGroup':
           return {};
         case 'Page.getFrameTree':
@@ -36,17 +37,15 @@ function createMockCdpClient(initialText = 'Hello', initialCaret = 5, options = 
         case 'Page.createIsolatedWorld':
           return { executionContextId: 42 };
         case 'Runtime.evaluate':
-          return { result: { objectId: 'editor-obj-1' } };
-        case 'Runtime.callFunctionOn':
-          return {
-            result: {
-              value: {
-                text,
-                caret,
-                terminalFiller: false,
-              },
-            },
+          return options.onEvaluate ? options.onEvaluate(params) : { result: { objectId: 'editor-obj-1' } };
+        case 'Runtime.callFunctionOn': {
+          const readVal = options.nextReadValue ? options.nextReadValue() : {
+            text,
+            caret,
+            terminalFiller: false,
           };
+          return { result: { value: readVal } };
+        }
         case 'Accessibility.getPartialAXTree':
           return {
             nodes: [
@@ -265,4 +264,59 @@ test('DebuggerSession.read accepts structured non-active blocks via paragraphAXT
       { name: 'editable', value: { value: 'richtext' } },
     ],
   }, { text: logicalText, caret: logicalText.length, terminalFiller: true, paragraphAXText: renderedAxText }));
+});
+
+test('DebuggerSession.read tolerates <= 2px canvasPosition drift and rejects larger or cross-page shifts', async () => {
+  let callCount = 0;
+  let positions = ['0:100:50', '0:102:49'];
+  const client = createMockCdpClient('Hello', 5, {
+    nextReadValue() {
+      const canvasPosition = positions[callCount % 2];
+      callCount++;
+      return { text: 'Hello', caret: 5, canvasPosition, terminalFiller: false, paragraphAXText: 'Hello' };
+    },
+  });
+  // Override AX properties to satisfy canvas multiline requirement.
+  const origSend = client.sendCommand.bind(client);
+  client.sendCommand = async (method, params) => {
+    const res = await origSend(method, params);
+    if (method === 'Accessibility.getPartialAXTree') {
+      res.nodes[0].properties = [
+        { name: 'focused', value: { value: true } },
+        { name: 'editable', value: { value: 'richtext' } },
+        { name: 'multiline', value: { value: true } },
+      ];
+    }
+    return res;
+  };
+
+  const session = new DebuggerSession(client);
+  await session.enable();
+  const snap = await session.read();
+  assert.equal(snap.canvasPosition, '0:102:49');
+
+  callCount = 0;
+  positions = ['0:100:50', '0:104:50'];
+  await assert.rejects(() => session.read(), (err) => err instanceof TypingError && err.kind === 'evidence');
+
+  callCount = 0;
+  positions = ['0:100:50', '1:100:50'];
+  await assert.rejects(() => session.read(), (err) => err instanceof TypingError && err.kind === 'evidence');
+  await session.detach();
+});
+
+test('DebuggerSession.resyncFocus re-enables focus emulation, evaluates refocus, and refreshes Accessibility', async () => {
+  const client = createMockCdpClient('Hi', 2);
+  const session = new DebuggerSession(client);
+  await session.enable();
+  await session.relaxFocus();
+
+  const beforeLen = client.commands.length;
+  await session.resyncFocus();
+  const resyncCommands = client.commands.slice(beforeLen);
+  assert(resyncCommands.some((c) => c.method === 'Emulation.setFocusEmulationEnabled' && c.params.enabled === true));
+  assert(resyncCommands.some((c) => c.method === 'Runtime.evaluate'));
+  assert(resyncCommands.some((c) => c.method === 'Accessibility.disable'));
+  assert(resyncCommands.some((c) => c.method === 'Accessibility.enable'));
+  await session.detach();
 });

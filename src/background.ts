@@ -13,13 +13,31 @@ import {
   navigated,
   normalizeRhythmSettings,
   PANEL_DRAFT,
+  PANEL_QUEUE,
   PANEL_STATE,
   PREFERENCES_REVIEWED,
+  RUN_CHECKPOINT,
   TypingError,
 } from './shared.ts';
-import type { Binding, Draft, PanelAction, PanelState, RhythmSettings, WindowReturn } from './shared.ts';
+import type {
+  Binding,
+  BreakpointSuggestion,
+  Draft,
+  PanelAction,
+  PanelState,
+  RhythmSettings,
+  RunCheckpoint,
+  WindowReturn,
+} from './shared.ts';
 import { readTarget, retryEvidence, samePage, withDeadline } from './target.ts';
-import { anchorAt, compileText, inspectText } from './trajectory.ts';
+import {
+  anchorAt,
+  compileText,
+  detectDraftBreakpoint,
+  inspectText,
+  sameCanvasPosition,
+  sliceDraftAfterFinalChars,
+} from './trajectory.ts';
 import type { Anchor, TaskPlan } from './trajectory.ts';
 
 const RETURN_RECORD = 'typingWindowReturn';
@@ -33,6 +51,7 @@ let checkingTabId: number | null = null;
 let readingContext = false;
 let draft = EMPTY_DRAFT;
 let run: TypingRun | undefined;
+let runCheckpoint: RunCheckpoint | undefined;
 let returnRecord: WindowReturn | undefined;
 let returning = false;
 let view: PanelState = {
@@ -48,6 +67,7 @@ let view: PanelState = {
   rhythmLatencyMs: null,
   canResume: false, canReturn: false, accessibilityHelp: false,
   contextBefore: '', contextAfter: '', promptSnippet: '', preferencesReviewed: false,
+  breakpoint: null,
   diagnostics: [],
 };
 
@@ -70,10 +90,21 @@ function publish(change: Partial<PanelState> = {}) {
 
 async function restoreState() {
   const [local, session] = await Promise.all([
-    chrome.storage.local.get([BLUR_SETTING, RHYTHM_SETTING, PREFERENCES_REVIEWED]),
+    chrome.storage.local.get([BLUR_SETTING, RHYTHM_SETTING, PREFERENCES_REVIEWED, PANEL_DRAFT, RUN_CHECKPOINT]),
     chrome.storage.session.get([PANEL_STATE, PANEL_DRAFT, RETURN_RECORD, DEBUG_TAB]),
   ]);
-  draft = (session[PANEL_DRAFT] as Draft | undefined) ?? EMPTY_DRAFT;
+  const localDraft = local[PANEL_DRAFT] as Draft | undefined;
+  const sessionDraft = session[PANEL_DRAFT] as Draft | undefined;
+  if (localDraft) {
+    draft = localDraft;
+  } else if (sessionDraft) {
+    draft = sessionDraft;
+    void chrome.storage.local.set({ [PANEL_DRAFT]: draft }).catch(() => undefined);
+    void chrome.storage.session.remove(PANEL_DRAFT).catch(() => undefined);
+  } else {
+    draft = EMPTY_DRAFT;
+  }
+  runCheckpoint = (local[RUN_CHECKPOINT] as RunCheckpoint | undefined) ?? undefined;
   returnRecord = (session[RETURN_RECORD] as WindowReturn | null | undefined) ?? undefined;
   const debugTabId = session[DEBUG_TAB];
   const previous = session[PANEL_STATE] as PanelState | undefined;
@@ -100,27 +131,59 @@ async function restoreState() {
     await chrome.debugger.detach({ tabId: debugTabId }).catch(() => undefined);
   }
   if (previous && ['starting', 'running', 'loading', 'pausing', 'paused', 'reconcile', 'stopping'].includes(previous.phase)) {
-    publish({ phase: 'stopped', message: '扩展会话已中断。请查看正文确认最后的输入，再重新检查。',
+    const interruptedMsg = runCheckpoint && runCheckpoint.confirmedText.length > 0
+      ? `扩展会话已重启（上次已确认约前 ${runCheckpoint.confirmedText.length} 字）。请把光标放在上次输入末尾后点「检查光标位置」，可一键从断点继续。`
+      : '扩展会话已中断。请查看正文确认最后的输入，再重新检查。';
+    publish({ phase: 'stopped', message: interruptedMsg,
       sent: previous.sent, confirmed: previous.confirmed, retries: previous.retries ?? 0,
       total: previous.total, plannedBackspaces: previous.plannedBackspaces ?? 0,
-      diagnostics: previous.diagnostics ?? [], pauseOnBlur, preferencesReviewed, ...contextFields, ...rhythmFields,
+      diagnostics: previous.diagnostics ?? [], pauseOnBlur, preferencesReviewed, breakpoint: null,
+      ...contextFields, ...rhythmFields,
       activeRhythmEngine: previous.activeRhythmEngine ?? null,
       rhythmFallbackReason: previous.rhythmFallbackReason ?? null,
       rhythmLatencyMs: previous.rhythmLatencyMs ?? null });
   } else if (previous && ['complete', 'stopped', 'blocked'].includes(previous.phase)) {
     publish({ ...previous, retries: previous.retries ?? 0, plannedBackspaces: previous.plannedBackspaces ?? 0,
-      pauseOnBlur, preferencesReviewed, ...contextFields, ...rhythmFields,
+      pauseOnBlur, preferencesReviewed, breakpoint: previous.breakpoint ?? null, ...contextFields, ...rhythmFields,
       activeRhythmEngine: previous.activeRhythmEngine ?? null,
       rhythmFallbackReason: previous.rhythmFallbackReason ?? null,
       rhythmLatencyMs: previous.rhythmLatencyMs ?? null });
   } else {
-    publish({ pauseOnBlur, preferencesReviewed, ...contextFields, ...rhythmFields });
+    publish({ pauseOnBlur, preferencesReviewed, breakpoint: null, ...contextFields, ...rhythmFields });
   }
 }
 
 function saveDraft(value: Draft) {
   draft = value;
-  void chrome.storage.session.set({ [PANEL_DRAFT]: draft }).catch(() => undefined);
+  void chrome.storage.local.set({ [PANEL_DRAFT]: draft }).catch(() => undefined);
+}
+
+function saveRunCheckpoint(cp: RunCheckpoint | undefined) {
+  runCheckpoint = cp;
+  if (cp) {
+    void chrome.storage.local.set({ [RUN_CHECKPOINT]: cp }).catch(() => undefined);
+  } else {
+    void chrome.storage.local.remove(RUN_CHECKPOINT).catch(() => undefined);
+  }
+}
+
+function computeBreakpoint(anchor: Anchor, binding: Binding, currentDraft: Draft): BreakpointSuggestion | null {
+  if (currentDraft.fixture || !currentDraft.text.trim()) return null;
+  const match = detectDraftBreakpoint({
+    docLeft: anchor.left,
+    rawDraft: currentDraft.text,
+    draftMarkup: currentDraft.draftMarkup ?? (!currentDraft.fixture && !currentDraft.linear),
+    checkpoint: runCheckpoint,
+    fileId: binding.fileId,
+    documentTab: binding.documentTab,
+  });
+  if (!match) return null;
+  return {
+    fileId: binding.fileId,
+    documentTab: binding.documentTab,
+    draftRevision: currentDraft.revision,
+    ...match,
+  };
 }
 
 function sameDraft(left: Draft, right: Draft) {
@@ -148,9 +211,12 @@ function edit(value: Draft) {
       total: 0,
       plannedBackspaces: 0,
       accessibilityHelp: false,
+      breakpoint: null,
       ...(clearStaleAnchor ? { contextBefore: '', contextAfter: '', promptSnippet: '' } : {}),
       message: '文本已更改。请重新检查正文和光标。',
     });
+  } else if (view.breakpoint) {
+    publish({ breakpoint: null });
   }
 }
 
@@ -196,6 +262,7 @@ async function readContext(tabId: number | null) {
       contextBefore: '',
       contextAfter: '',
       promptSnippet: '',
+      breakpoint: null,
       message: failure?.message ?? '未能读回当前光标上下文。',
       accessibilityHelp: failure?.kind === 'evidence',
     });
@@ -210,9 +277,10 @@ async function readContext(tabId: number | null) {
     checked.anchor.left === anchor.left &&
     checked.anchor.right === anchor.right &&
     checked.anchor.editorNode === anchor.editorNode &&
-    checked.anchor.canvasPosition === anchor.canvasPosition,
+    sameCanvasPosition(checked.anchor.canvasPosition, anchor.canvasPosition, 2),
   );
   if (!stillSameChecked) checked = undefined;
+  const breakpoint = computeBreakpoint(anchor, binding, draft);
   publish({
     phase: stillSameChecked ? 'ready' : 'idle',
     ...(stillSameChecked ? {} : { checkedTabId: null, checkedRevision: null, total: 0, plannedBackspaces: 0 }),
@@ -220,6 +288,7 @@ async function readContext(tabId: number | null) {
     contextBefore: ctx.contextBefore,
     contextAfter: ctx.contextAfter,
     promptSnippet: ctx.promptSnippet,
+    breakpoint,
     message: ctx.promptSnippet ? '已读回光标上下文与附近题干。' : '已读回光标位置（上方暂无题干内容）。',
   });
 }
@@ -231,7 +300,7 @@ async function check(tabId: number | null, input: Draft, preferencesReviewed: bo
   saveDraft(input);
   publish({ phase: 'checking', message: '正在读取编辑目标的无障碍正文和光标。', checkedTabId: null,
     checkedRevision: null, accessibilityHelp: false, sent: 0, confirmed: 0, retries: 0, total: 0, plannedBackspaces: 0,
-    canResume: false, contextBefore: '', contextAfter: '', promptSnippet: '',
+    canResume: false, contextBefore: '', contextAfter: '', promptSnippet: '', breakpoint: null,
     diagnostics: [], activeRhythmEngine: null, rhythmFallbackReason: null, rhythmLatencyMs: null });
   let failure: TypingError | undefined;
   try {
@@ -277,7 +346,7 @@ async function check(tabId: number | null, input: Draft, preferencesReviewed: bo
   }
   if (!sameDraft(draft, input)) {
     checked = undefined;
-    publish({ phase: 'idle', message: '检查期间文本已更改。请重新检查。' });
+    publish({ phase: 'idle', breakpoint: null, message: '检查期间文本已更改。请重新检查。' });
     return;
   }
   if (failure || !checked) {
@@ -286,11 +355,13 @@ async function check(tabId: number | null, input: Draft, preferencesReviewed: bo
       contextBefore: '',
       contextAfter: '',
       promptSnippet: '',
+      breakpoint: null,
       message: failure?.message ?? '预检中断，请重新检查。',
       accessibilityHelp: failure?.kind === 'evidence',
     });
   } else {
     const ctx = extractCursorContext(checked.anchor.left, checked.anchor.right);
+    const breakpoint = computeBreakpoint(checked.anchor, checked.binding, input);
     const plannedBackspaces = checked.plan.steps.filter((step) => step.kind === 'backspace').length;
     const bsPct = checked.plan.text.length > 0
       ? Math.round((plannedBackspaces / checked.plan.text.length) * 1000) / 10
@@ -300,7 +371,7 @@ async function check(tabId: number | null, input: Draft, preferencesReviewed: bo
       : `（共 ${checked.plan.steps.length} 步）`;
     publish({ phase: 'ready', message: `已确认当前正文和折叠光标${planSummary}。开始后会把这一个标签页移入独立窗口。`,
       checkedTabId: checked.binding.tabId, checkedRevision: input.revision, accessibilityHelp: false,
-      contextBefore: ctx.contextBefore, contextAfter: ctx.contextAfter, promptSnippet: ctx.promptSnippet });
+      contextBefore: ctx.contextBefore, contextAfter: ctx.contextAfter, promptSnippet: ctx.promptSnippet, breakpoint });
   }
 }
 
@@ -391,18 +462,130 @@ function start(tabId: number | null, input: Draft, preferencesReviewed: boolean)
     revisionLevel: view.revisionLevel,
   });
   let createdRun: TypingRun | undefined;
-  const rhythm = buildRunRhythm(checked, settings, input.seed, () => createdRun);
+  const targetChecked = checked;
+  const activeDraft = input;
+  const rhythm = buildRunRhythm(targetChecked, settings, input.seed, () => createdRun);
   createdRun = new TypingRun({
-    checked, existingWindow: returnRecord, pauseOnBlur: () => view.pauseOnBlur, publish,
+    checked: targetChecked, existingWindow: returnRecord, pauseOnBlur: () => view.pauseOnBlur, publish,
     navigationPending: () => tabId !== null && pendingNavigation.has(tabId),
     rememberWindow: (record) => { returnRecord = record; publish(); },
+    onProgress: ({ confirmed, confirmedText, total, done }) => {
+      if (done) {
+        saveRunCheckpoint(undefined);
+      } else if (confirmed > 0 && confirmedText.length > 0 && !activeDraft.fixture) {
+        saveRunCheckpoint({
+          fileId: targetChecked.binding.fileId,
+          documentTab: targetChecked.binding.documentTab,
+          draftRevision: activeDraft.revision,
+          finalText: targetChecked.plan.text,
+          confirmedText,
+          confirmedSteps: confirmed,
+          totalSteps: total,
+          updatedAt: new Date().toISOString(),
+        });
+      }
+    },
     finished: () => { run = undefined; },
     rhythm,
   });
   run = createdRun;
   checked = undefined;
-  publish({ activeRhythmEngine: null, rhythmFallbackReason: null, rhythmLatencyMs: null });
+  publish({ activeRhythmEngine: null, rhythmFallbackReason: null, rhythmLatencyMs: null, breakpoint: null });
   run.start();
+}
+
+function applyBreakpoint() {
+  if (run || returning || readingContext || view.phase === 'checking') return;
+  const bp = view.breakpoint;
+  if (!bp || bp.alreadyComplete || bp.skipChars <= 0 || bp.draftRevision !== draft.revision) {
+    publish({ breakpoint: null });
+    return;
+  }
+  const draftMarkup = draft.draftMarkup ?? (!draft.fixture && !draft.linear);
+  let remaining: string;
+  try {
+    remaining = sliceDraftAfterFinalChars(draft.text, bp.skipChars, draftMarkup);
+  } catch {
+    publish({ breakpoint: null });
+    return;
+  }
+  const { issue, count } = inspectText(remaining);
+  if (!remaining || issue || !count) {
+    publish({ breakpoint: null, message: '当前草稿已全部写入或剩余文本为空。' });
+    return;
+  }
+  const nextDraft: Draft = {
+    ...draft,
+    text: remaining,
+    fixture: false,
+    revision: crypto.randomUUID(),
+  };
+  saveDraft(nextDraft);
+  saveRunCheckpoint(undefined);
+
+  if (checked && view.phase === 'ready' && checked.binding.fileId === bp.fileId && checked.binding.documentTab === bp.documentTab) {
+    try {
+      const plan = compileText(nextDraft.text, {
+        fixture: false,
+        linear: nextDraft.linear,
+        seed: nextDraft.seed,
+        draftMarkup: nextDraft.draftMarkup ?? !nextDraft.linear,
+        revisionLevel: view.revisionLevel,
+      });
+      checked = { binding: checked.binding, anchor: checked.anchor, plan };
+      const plannedBackspaces = plan.steps.filter((step) => step.kind === 'backspace').length;
+      publish({
+        phase: 'ready',
+        checkedTabId: checked.binding.tabId,
+        checkedRevision: nextDraft.revision,
+        total: plan.steps.length,
+        plannedBackspaces,
+        breakpoint: null,
+        message: `已跳过前 ${bp.skipChars} 字（剩余 ${plan.text.length} 字 / ${plan.steps.length} 步），保持当前光标就绪，可直接点击「开始写入」。`,
+      });
+      return;
+    } catch {
+      // Fall through to idle re-check if recompile failed.
+    }
+  }
+
+  checked = undefined;
+  publish({
+    phase: 'idle',
+    checkedTabId: null,
+    checkedRevision: null,
+    total: 0,
+    plannedBackspaces: 0,
+    breakpoint: null,
+    message: `已跳过前 ${bp.skipChars} 字（剩余 ${remaining.length} 字）。请点击「检查光标位置」确认后开始写入。`,
+  });
+}
+
+async function clearStorage() {
+  if (run || returning || readingContext || view.phase === 'checking') return;
+  checked = undefined;
+  draft = EMPTY_DRAFT;
+  runCheckpoint = undefined;
+  await Promise.all([
+    chrome.storage.local.remove([PANEL_DRAFT, PANEL_QUEUE, RUN_CHECKPOINT]).catch(() => undefined),
+    chrome.storage.session.remove([PANEL_DRAFT, PANEL_QUEUE]).catch(() => undefined),
+  ]);
+  publish({
+    phase: 'idle',
+    checkedTabId: null,
+    checkedRevision: null,
+    sent: 0,
+    confirmed: 0,
+    retries: 0,
+    total: 0,
+    plannedBackspaces: 0,
+    accessibilityHelp: false,
+    contextBefore: '',
+    contextAfter: '',
+    promptSnippet: '',
+    breakpoint: null,
+    message: '已清空本机保存的草稿、队列与断点记录。',
+  });
 }
 
 async function returnToOriginalWindow() {
@@ -435,6 +618,9 @@ async function route(request: PanelAction): Promise<PanelState> {
     case 'resume': run?.resume(); break;
     case 'stop': run?.stop(); break;
     case 'return': await returnToOriginalWindow(); break;
+    case 'applyBreakpoint': applyBreakpoint(); break;
+    case 'dismissBreakpoint': publish({ breakpoint: null }); break;
+    case 'clearStorage': await clearStorage(); break;
     case 'setPreferencesReviewed': {
       const reviewed = request.value === true;
       await chrome.storage.local.set({ [PREFERENCES_REVIEWED]: reviewed });
@@ -459,7 +645,7 @@ async function route(request: PanelAction): Promise<PanelState> {
       if (run && view.pauseOnBlur) {
         const task = run;
         const window = await chrome.windows.get(task.windowId).catch(() => null);
-        if (window && !window.focused && !task.moving && run === task) task.interrupt(windowBlurred());
+        if (window && !window.focused && !task.moving && !task.focusing && run === task) task.interrupt(windowBlurred());
       }
       break;
     case 'setRhythmSettings': {
@@ -514,6 +700,7 @@ function invalidateCheck(tabId: number, reason: TypingError) {
     contextBefore: '',
     contextAfter: '',
     promptSnippet: '',
+    breakpoint: null,
     message: reason.message,
   });
 }
@@ -583,6 +770,7 @@ chrome.tabs.onRemoved.addListener((tabId) => {
       contextBefore: '',
       contextAfter: '',
       promptSnippet: '',
+      breakpoint: null,
       message: '通过检查的标签页已关闭。',
     });
   }
@@ -609,7 +797,7 @@ chrome.windows.onBoundsChanged.addListener((window) => {
 function windowBlurred() { return new TypingError('文档窗口失焦。切回窗口后可以继续核对。', 'environment'); }
 
 chrome.windows.onFocusChanged.addListener((windowId) => {
-  if (run && !run.moving && view.pauseOnBlur && windowId !== run.windowId) run.interrupt(windowBlurred());
+  if (run && !run.moving && !run.focusing && view.pauseOnBlur && windowId !== run.windowId) run.interrupt(windowBlurred());
 });
 
 chrome.debugger.onDetach.addListener((source) => {

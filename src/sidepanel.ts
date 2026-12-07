@@ -90,6 +90,16 @@ const windowNote = element<HTMLParagraphElement>('window-note');
 const textarea = element<HTMLTextAreaElement>('draft');
 const fixture = element<HTMLButtonElement>('fixture');
 const preview = element<HTMLPreElement>('sample');
+const clearDraftBtn = element<HTMLButtonElement>('clear-draft-btn');
+const clearStorageBtn = element<HTMLButtonElement>('clear-storage-btn');
+const breakpointStrip = element<HTMLDivElement>('breakpoint-strip');
+const breakpointTitle = element<HTMLSpanElement>('breakpoint-title');
+const breakpointBadge = element<HTMLSpanElement>('breakpoint-badge');
+const breakpointBefore = element<HTMLSpanElement>('breakpoint-before');
+const breakpointAfter = element<HTMLSpanElement>('breakpoint-after');
+const dismissBreakpointBtn = element<HTMLButtonElement>('dismiss-breakpoint');
+const applyBreakpointBtn = element<HTMLButtonElement>('apply-breakpoint');
+const markDoneBreakpointBtn = element<HTMLButtonElement>('mark-done-breakpoint');
 
 const labels: Record<Phase, string> = {
   idle: '等待检查',
@@ -146,6 +156,10 @@ let prefExpanded = false;
 let hiddenSinglePrompt = false;
 let lastPromptSnippetSeen = '';
 let prevPhase: Phase | undefined;
+let clearDraftConfirmTimer: ReturnType<typeof setTimeout> | undefined;
+let clearStorageConfirmTimer: ReturnType<typeof setTimeout> | undefined;
+let clearDraftArmed = false;
+let clearStorageArmed = false;
 
 function estimateSeconds(chars: number, targetWpm: number, rev: RevisionLevel, isFixture: boolean): number {
   if (chars <= 0) return 0;
@@ -182,9 +196,54 @@ function setActiveTab(tab: 'write' | 'settings') {
 function saveQueue(next: PanelQueueState) {
   queueState = next;
   queuePending++;
-  void chrome.storage.session.set({ [PANEL_QUEUE]: next }).catch(() => undefined).finally(() => {
+  void chrome.storage.local.set({ [PANEL_QUEUE]: next }).catch(() => undefined).finally(() => {
     queuePending--;
   });
+}
+
+function resetClearConfirm(which: 'draft' | 'storage') {
+  if (which === 'draft') {
+    clearDraftArmed = false;
+    clearTimeout(clearDraftConfirmTimer);
+    clearDraftConfirmTimer = undefined;
+    clearDraftBtn.textContent = '清空';
+  } else {
+    clearStorageArmed = false;
+    clearTimeout(clearStorageConfirmTimer);
+    clearStorageConfirmTimer = undefined;
+    clearStorageBtn.textContent = '清空本地草稿与队列';
+  }
+}
+
+function updateClearButtonsVisibility(locked: boolean) {
+  const hasAnythingStored = Boolean(draft.text) ||
+    queueState.mode === 'queue' ||
+    queueState.items.length > 1 ||
+    Boolean(queueState.items[0]?.text) ||
+    Boolean(queueState.items[0]?.prompt);
+  clearDraftBtn.hidden = locked || !hasAnythingStored;
+  clearStorageBtn.disabled = locked;
+  if (locked) {
+    resetClearConfirm('draft');
+    resetClearConfirm('storage');
+  }
+}
+
+async function performClearAllStorage() {
+  resetClearConfirm('draft');
+  resetClearConfirm('storage');
+  queuePending++;
+  editPending++;
+  try {
+    queueState = createDefaultQueueState('single');
+    hiddenSinglePrompt = false;
+    lastPromptSnippetSeen = '';
+    showDraft(EMPTY_DRAFT);
+    await send({ type: 'panel', action: 'clearStorage' });
+  } finally {
+    queuePending--;
+    editPending--;
+  }
 }
 
 function updateTextMeta() {
@@ -215,6 +274,7 @@ function showDraft(value: Draft) {
   preview.textContent = markup.preview;
   element('fixture-note').hidden = !draft.fixture;
   renderQueueUI();
+  updateClearButtonsVisibility(textarea.readOnly);
   if (view) render(view);
 }
 
@@ -329,6 +389,31 @@ function renderQueueUI() {
     : (hiddenSinglePrompt ? '' : (view?.promptSnippet ?? ''));
   promptStrip.hidden = !displayedPrompt;
   promptText.textContent = displayedPrompt;
+  updateClearButtonsVisibility(locked);
+}
+
+function renderBreakpointUI(state: PanelState, locked: boolean) {
+  const bp = state.breakpoint;
+  const show = Boolean(bp && !locked && bp.draftRevision === draft.revision);
+  breakpointStrip.hidden = !show;
+  if (!show || !bp) return;
+
+  if (bp.alreadyComplete) {
+    breakpointTitle.textContent = `检测到当前草稿已全部写入（共 ${bp.totalFinalChars} 字）`;
+  } else {
+    const pct = bp.totalFinalChars > 0 ? Math.round((bp.skipChars / bp.totalFinalChars) * 100) : 0;
+    breakpointTitle.textContent = `检测到断点：光标前已落地前 ${bp.skipChars} / ${bp.totalFinalChars} 字（${pct}%）`;
+  }
+  breakpointBadge.hidden = !bp.matchedCheckpoint;
+  breakpointBefore.textContent = bp.beforeTail ? bp.beforeTail.replace(/\r?\n/g, ' ↵ ') : '草稿开头';
+  breakpointAfter.textContent = bp.alreadyComplete
+    ? '（已达草稿末尾）'
+    : (bp.afterHead.replace(/\r?\n/g, ' ↵ ') || '草稿末尾');
+  applyBreakpointBtn.hidden = bp.alreadyComplete;
+  applyBreakpointBtn.disabled = locked;
+  applyBreakpointBtn.textContent = `跳过已打前 ${bp.skipChars} 字，从断点继续`;
+  markDoneBreakpointBtn.hidden = !bp.alreadyComplete || queueState.mode !== 'queue';
+  markDoneBreakpointBtn.disabled = locked;
 }
 
 function renderAnchorUI(state: PanelState) {
@@ -515,8 +600,10 @@ function render(state: PanelState) {
 
   renderPreferencesUI(review.checked, textarea.readOnly);
   renderRhythm(state, textarea.readOnly);
+  renderBreakpointUI(state, textarea.readOnly);
   renderAnchorUI(state);
   renderQueueUI();
+  updateClearButtonsVisibility(textarea.readOnly);
   renderContextualActions(state, inTask, valid);
 
   help.hidden = !state.accessibilityHelp;
@@ -531,12 +618,14 @@ async function updateSelection() {
   if (view) render(view);
 }
 
-async function send(request: PanelAction) {
+async function send(request: PanelAction): Promise<PanelState | undefined> {
   try {
     const state = await chrome.runtime.sendMessage(request) as PanelState;
     if (state) render(state);
+    return state;
   } catch {
     message.textContent = '侧栏暂时无法连接扩展。请重新打开侧栏。';
+    return undefined;
   }
 }
 
@@ -615,6 +704,59 @@ pause.onclick = () => void send({ type: 'panel', action: 'pause' });
 resume.onclick = () => void send({ type: 'panel', action: 'resume' });
 stop.onclick = () => void send({ type: 'panel', action: 'stop' });
 moveBack.onclick = () => void send({ type: 'panel', action: 'return' });
+
+dismissBreakpointBtn.onclick = () => void send({ type: 'panel', action: 'dismissBreakpoint' });
+
+applyBreakpointBtn.onclick = async () => {
+  if (textarea.readOnly) return;
+  const nextState = await send({ type: 'panel', action: 'applyBreakpoint' });
+  const stored = await chrome.storage.local.get(PANEL_DRAFT).catch(() => ({} as Record<string, unknown>));
+  const syncedDraft = (stored[PANEL_DRAFT] as Draft | undefined) ?? draft;
+  if (syncedDraft.revision !== draft.revision || syncedDraft.text !== draft.text) {
+    if (queueState.mode === 'queue' && syncedDraft.revision && syncedDraft.text !== activeQueueItem(queueState).text) {
+      const current = activeQueueItem(queueState);
+      current.text = syncedDraft.text;
+      current.status = 'pending';
+      saveQueue({ ...queueState, items: [...queueState.items] });
+    }
+    showDraft(syncedDraft);
+  }
+  if (nextState) render(nextState);
+};
+
+markDoneBreakpointBtn.onclick = () => {
+  if (textarea.readOnly || queueState.mode !== 'queue') return;
+  const current = activeQueueItem(queueState);
+  current.status = 'done';
+  saveQueue({ ...queueState, items: [...queueState.items] });
+  renderQueueUI();
+  void send({ type: 'panel', action: 'dismissBreakpoint' });
+  if (view) render(view);
+};
+
+clearDraftBtn.onclick = () => {
+  if (textarea.readOnly) return;
+  if (!clearDraftArmed) {
+    clearDraftArmed = true;
+    clearDraftBtn.textContent = queueState.items.length > 1 ? '确认全部清空？' : '确认清空？';
+    clearTimeout(clearDraftConfirmTimer);
+    clearDraftConfirmTimer = setTimeout(() => resetClearConfirm('draft'), 3000);
+    return;
+  }
+  void performClearAllStorage();
+};
+
+clearStorageBtn.onclick = () => {
+  if (textarea.readOnly) return;
+  if (!clearStorageArmed) {
+    clearStorageArmed = true;
+    clearStorageBtn.textContent = '再次点击确认清空本地数据';
+    clearTimeout(clearStorageConfirmTimer);
+    clearStorageConfirmTimer = setTimeout(() => resetClearConfirm('storage'), 3000);
+    return;
+  }
+  void performClearAllStorage();
+};
 
 nextQuestion.onclick = () => {
   if (textarea.readOnly) return;
@@ -695,13 +837,28 @@ review.onchange = () => {
 };
 
 chrome.storage.onChanged.addListener((changes, area) => {
-  if (area !== 'session') return;
-  if (changes[PANEL_QUEUE]?.newValue && !queuePending) {
-    queueState = normalizeQueueState(changes[PANEL_QUEUE].newValue);
-    renderQueueUI();
+  if (area === 'session') {
+    if (changes[PANEL_STATE]?.newValue) render(changes[PANEL_STATE].newValue as PanelState);
+    return;
   }
-  if (changes[PANEL_DRAFT]?.newValue && !editPending) showDraft(changes[PANEL_DRAFT].newValue as Draft);
-  if (changes[PANEL_STATE]?.newValue) render(changes[PANEL_STATE].newValue as PanelState);
+  if (area !== 'local') return;
+  if (PANEL_QUEUE in changes && !queuePending) {
+    queueState = changes[PANEL_QUEUE].newValue
+      ? normalizeQueueState(changes[PANEL_QUEUE].newValue)
+      : createDefaultQueueState('single');
+    renderQueueUI();
+    if (view) render(view);
+  }
+  if (PANEL_DRAFT in changes && !editPending) {
+    const nextDraft = (changes[PANEL_DRAFT].newValue as Draft | undefined) ?? EMPTY_DRAFT;
+    if (queueState.mode === 'queue' && nextDraft.revision && nextDraft.text !== activeQueueItem(queueState).text) {
+      const current = activeQueueItem(queueState);
+      current.text = nextDraft.text;
+      current.status = 'pending';
+      saveQueue({ ...queueState, items: [...queueState.items] });
+    }
+    showDraft(nextDraft);
+  }
 });
 
 chrome.tabs.onActivated.addListener(() => void updateSelection());
@@ -711,11 +868,20 @@ chrome.tabs.onDetached.addListener(() => void updateSelection());
 
 void updateSelection();
 showDraft(EMPTY_DRAFT);
-void chrome.storage.session.get([PANEL_DRAFT, PANEL_QUEUE]).then((stored) => {
-  if (stored[PANEL_QUEUE]) {
-    queueState = normalizeQueueState(stored[PANEL_QUEUE]);
+void Promise.all([
+  chrome.storage.local.get([PANEL_DRAFT, PANEL_QUEUE]),
+  chrome.storage.session.get([PANEL_DRAFT, PANEL_QUEUE]),
+]).then(([localStored, sessionStored]) => {
+  const rawQueue = localStored[PANEL_QUEUE] ?? sessionStored[PANEL_QUEUE];
+  if (!localStored[PANEL_QUEUE] && sessionStored[PANEL_QUEUE]) {
+    void chrome.storage.local.set({ [PANEL_QUEUE]: sessionStored[PANEL_QUEUE] }).catch(() => undefined);
+    void chrome.storage.session.remove(PANEL_QUEUE).catch(() => undefined);
+  }
+  if (rawQueue) {
+    queueState = normalizeQueueState(rawQueue);
     renderQueueUI();
   }
-  if (!draft.revision && stored[PANEL_DRAFT]) showDraft(stored[PANEL_DRAFT] as Draft);
+  const rawDraft = (localStored[PANEL_DRAFT] ?? sessionStored[PANEL_DRAFT]) as Draft | undefined;
+  if (!draft.revision && rawDraft) showDraft(rawDraft);
 });
 void send({ type: 'panel', action: 'state' });

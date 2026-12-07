@@ -9,8 +9,13 @@ function createFakeEnvironment(initialText = 'Before ', initialCaret = 7, option
   let caret = initialCaret;
   let attached = false;
   let guarded = false;
+  let focused = true;
   let onGuardFault;
   let droppedOnce = false;
+  let focusWindowCalls = 0;
+  let resyncCalls = 0;
+  let failReadUntilResync = false;
+  let readDriftPx = 0;
   const detachListeners = new Set();
   const keyEvents = [];
 
@@ -40,7 +45,8 @@ function createFakeEnvironment(initialText = 'Before ', initialCaret = 7, option
     const visibleText = text.slice(cropStart);
     const visibleCaret = caret - cropStart;
     const pageNum = cropStart > 0 ? 1 : 0;
-    const canvasPosition = braille ? `${pageNum}:${24 + visibleCaret * 7}:24` : undefined;
+    const xDrift = options.getReadDriftPx ? options.getReadDriftPx() : readDriftPx;
+    const canvasPosition = braille ? `${pageNum}:${24 + visibleCaret * 7 + xDrift}:24` : undefined;
     return {
       text: visibleText,
       caret: visibleCaret,
@@ -64,11 +70,21 @@ function createFakeEnvironment(initialText = 'Before ', initialCaret = 7, option
         case 'Accessibility.enable':
         case 'Runtime.releaseObjectGroup':
           return {};
+        case 'Accessibility.disable':
+          resyncCalls++;
+          failReadUntilResync = false;
+          return {};
         case 'Page.getFrameTree':
           return { frameTree: { frame: { id: 'frame-1' } } };
         case 'Page.createIsolatedWorld':
           return { executionContextId: 11 };
         case 'Runtime.evaluate':
+          if (typeof params.expression === 'string' && params.expression.includes('refocusDocsEditorIfIdle')) {
+            return { result: { value: true } };
+          }
+          if (failReadUntilResync) {
+            return { result: {} };
+          }
           return { result: { objectId: 'editor-1' } };
         case 'Runtime.callFunctionOn':
           return { result: { value: currentReadValue() } };
@@ -147,8 +163,12 @@ function createFakeEnvironment(initialText = 'Before ', initialCaret = 7, option
     async readTarget() {
       return {
         binding: { ...currentBinding, page: { ...currentBinding.page, guarded } },
-        focused: true,
+        focused,
       };
+    },
+    async focusWindow() {
+      focusWindowCalls++;
+      focused = true;
     },
     async armGuard(_binding, onFault) {
       guarded = true;
@@ -187,11 +207,17 @@ function createFakeEnvironment(initialText = 'Before ', initialCaret = 7, option
     keyEvents,
     get text() { return text; },
     get guarded() { return guarded; },
+    get attached() { return attached; },
+    get focusWindowCalls() { return focusWindowCalls; },
+    get resyncCalls() { return resyncCalls; },
+    setFocused(value) { focused = value; },
+    setFailReadUntilResync(value) { failReadUntilResync = value; },
+    setReadDriftPx(value) { readDriftPx = value; },
     triggerGuardFault(err) { onGuardFault?.(err); },
   };
 }
 
-function runTyping(env, plan, rhythm = new FixedRhythmProvider(5, 5)) {
+function runTyping(env, plan, rhythm = new FixedRhythmProvider(5, 5), extraOptions = {}) {
   const states = [];
   let finishedResolve;
   const done = new Promise((resolve) => { finishedResolve = resolve; });
@@ -199,13 +225,14 @@ function runTyping(env, plan, rhythm = new FixedRhythmProvider(5, 5)) {
 
   const runner = new TypingRun({
     checked: { binding: env.binding, anchor: env.anchor, plan },
-    pauseOnBlur: () => false,
+    pauseOnBlur: () => Boolean(extraOptions.pauseOnBlur),
     navigationPending: () => false,
     publish(change) {
       latestState = { ...latestState, ...change };
       states.push(latestState);
     },
     rememberWindow() {},
+    onProgress: extraOptions.onProgress,
     finished() {
       finishedResolve();
     },
@@ -533,4 +560,143 @@ test('TypingRun recovers from mid-batch debugger detach dropping an in-flight ke
   assert.equal(final.sent, 6);
   assert.equal(env2.text, 'abcdef');
   assert(final.diagnostics.some((d) => d.event === '部分派发已对齐'));
+});
+
+test('TypingRun detaches debugger on pause, calls host.focusWindow on resume, and emits progress checkpoints', async () => {
+  const progressEvents = [];
+  const env = createFakeEnvironment('', 0);
+  const plan = compileText('AB CD', { linear: true });
+
+  const handle = runTyping(env, plan, new FixedRhythmProvider(15, 5), {
+    pauseOnBlur: true,
+    onProgress(progress) {
+      progressEvents.push(progress);
+    },
+  });
+  handle.runner.start();
+  await waitFor(() => handle.latest().confirmed === 3);
+  env.setFocused(false);
+  handle.runner.pause();
+  await waitFor(() => handle.latest().phase === 'paused');
+  assert.equal(env.attached, false, 'Pause must detach debugger session cleanly');
+
+  const focusBeforeResume = env.focusWindowCalls;
+  handle.runner.resume();
+  await handle.done;
+
+  assert.equal(handle.latest().phase, 'complete');
+  assert.equal(env.focusWindowCalls, focusBeforeResume + 1);
+  assert.equal(env.text, 'AB CD');
+  assert.equal(progressEvents[0]?.confirmedText, 'AB ');
+  assert.equal(progressEvents.at(-1)?.done, true);
+  assert.equal(progressEvents.at(-1)?.confirmedText, 'AB CD');
+});
+
+test('TypingRun reconciles tail drop and self-heals mid-batch drop after transient blur interrupt without losing mayRetry', async () => {
+  const { TypingError } = await import('../src/shared.ts');
+
+  // Case 1: blur interrupts mid-batch while trailing key 'c' was dropped -> aligns 'ab' with 0 retries
+  let env1;
+  let blurFired1 = false;
+  env1 = createFakeEnvironment('', 0, {
+    dropPredicate(params) {
+      return !blurFired1 && params.type === 'keyDown' && params.key === 'c';
+    },
+    onKeyEvent(entry) {
+      if (!blurFired1 && entry.type === 'keyDown' && entry.key === 'c') {
+        blurFired1 = true;
+        env1.triggerGuardFault(new TypingError('文档页面进入隐藏或冻结状态。', 'environment'));
+      }
+    },
+  });
+  const handle1 = runTyping(env1, compileText('abcd', { linear: true }), new FixedRhythmProvider(25, 10));
+  handle1.runner.start();
+  await waitFor(() => handle1.latest().phase === 'paused' || handle1.latest().phase === 'reconcile');
+  assert.equal(env1.text, 'ab');
+
+  handle1.runner.resume();
+  await handle1.done;
+  assert.equal(handle1.latest().phase, 'complete');
+  assert.equal(handle1.latest().retries, 0);
+  assert.equal(env1.text, 'abcd');
+
+  // Case 2: blur interrupts right after batch dispatch where mid-batch key 'b' dropped (actual='acd') -> self-heals once
+  let env2;
+  let blurFired2 = false;
+  env2 = createFakeEnvironment('', 0, {
+    dropOnce: 'b',
+    onKeyEvent(entry) {
+      if (!blurFired2 && entry.type === 'keyUp' && entry.key === 'd') {
+        blurFired2 = true;
+        env2.triggerGuardFault(new TypingError('文档页面进入隐藏或冻结状态。', 'environment'));
+      }
+    },
+  });
+  const handle2 = runTyping(env2, compileText('abcd', { linear: true }), new FixedRhythmProvider(20, 10));
+  handle2.runner.start();
+  await waitFor(() => handle2.latest().phase === 'paused' || handle2.latest().phase === 'reconcile');
+  assert.equal(env2.text, 'acd');
+
+  handle2.runner.resume();
+  await handle2.done;
+  assert.equal(handle2.latest().phase, 'complete');
+  assert.equal(handle2.latest().retries, 1);
+  assert.equal(env2.text, 'abcd');
+});
+
+test('TypingRun resyncs focus/AX once on resume when editor focus temporarily drops without discarding pending retry', async () => {
+  const { TypingError } = await import('../src/shared.ts');
+  let env;
+  let blurFired = false;
+  env = createFakeEnvironment('', 0, {
+    dropPredicate(params) {
+      return !blurFired && params.type === 'keyDown' && params.key === 'c';
+    },
+    onKeyEvent(entry) {
+      if (!blurFired && entry.type === 'keyDown' && entry.key === 'c') {
+        blurFired = true;
+        env.triggerGuardFault(new TypingError('文档页面进入隐藏或冻结状态。', 'environment'));
+      }
+    },
+  });
+
+  const handle = runTyping(env, compileText('abcd', { linear: true }), new FixedRhythmProvider(25, 10));
+  handle.runner.start();
+  await waitFor(() => handle.latest().phase === 'paused' || handle.latest().phase === 'reconcile');
+
+  // Simulate stale focus/AX state right when resume starts until resyncFocus() runs
+  env.setFailReadUntilResync(true);
+  handle.runner.resume();
+  await handle.done;
+
+  const final = handle.latest();
+  assert.equal(final.phase, 'complete');
+  assert.equal(env.resyncCalls, 1);
+  assert(final.diagnostics.some((d) => d.event === '重新同步编辑器焦点与无障碍树'));
+  assert.equal(env.text, 'abcd');
+});
+
+test('TypingRun tolerates <= 2px canvasPosition drift between batches while rejecting > 2px drift', async () => {
+  const envOk = createFakeEnvironment('Hi', 2, { braille: true });
+  const handleOk = runTyping(envOk, compileText(' AB', { linear: true }), new FixedRhythmProvider(5, 5));
+  handleOk.runner.start();
+  await waitFor(() => handleOk.latest().confirmed === 1); // Batch 1: ' '
+  envOk.setReadDriftPx(2); // Simulate +2px render jitter
+  await handleOk.done;
+  assert.equal(handleOk.latest().phase, 'complete');
+  assert.equal(envOk.text, 'Hi AB');
+
+  let drift = 0;
+  const envBad = createFakeEnvironment('Hi', 2, {
+    braille: true,
+    getReadDriftPx: () => drift,
+  });
+  const handleBad = runTyping(envBad, compileText(' AB', { linear: true }), new FixedRhythmProvider(5, 5));
+  handleBad.runner.start();
+  await waitFor(() => handleBad.latest().confirmed === 1);
+  drift = 4; // >2px shift without typing must fail verification
+  await waitFor(() => handleBad.latest().phase === 'reconcile');
+  assert.match(handleBad.latest().message, /光标的页面位置/);
+  handleBad.runner.stop();
+  await handleBad.done;
 });
