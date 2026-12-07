@@ -1,5 +1,7 @@
 # TypeCadence
 
+[![Hugging Face Model](https://img.shields.io/badge/%F0%9F%A4%97%20Hugging%20Face-RhythmGPT--1M-FFD21E?logoColor=black)](https://huggingface.co/kyf-eng/RhythmGPT-1M)
+
 **Local Neural Typing Rhythm for Google Docs** · 基于端侧 1M 神经节奏模型的 Google Docs 逐键回放与多题写作辅助扩展（Chrome MV3）。
 
 > **100% Local & Private**：全部模型推理（`RhythmGPT-1M` ONNX + 本地 WASM SIMD）在浏览器本地完成，零外部 API 请求、零数据上传、零遥测埋点。
@@ -70,7 +72,7 @@ DOCS_HEADLESS=1 node tests/browser.mjs
 ## 项目结构与技术文档 / Architecture & Docs
 
 - `src/`：扩展 MV3 核心源码（`background.ts`、`debugger.ts`、`runner.ts`、`trajectory.ts`、`rhythm.ts`、`rhythm-onnx-core.ts`、`rhythm-worker.ts`、`queue.ts`、`sidepanel.{html,css,ts}`）
-- `models/`：端侧推理资产（`rhythm-1m.onnx`、`model_spec.json`）
+- `models/`：端侧推理资产（`rhythm-1m.onnx`、`model_spec.json`；独立权重与推理包托管于 Hugging Face：[kyf-eng/RhythmGPT-1M](https://huggingface.co/kyf-eng/RhythmGPT-1M)）
 - `scripts/`：构建与一键发行打包脚本（`build.mjs`、`package.mjs`）
 - `ml/`：RhythmGPT-1M 数据 ETL、特征对齐与 PyTorch/ONNX 训练脚本（不含原始语料）
 - [RHYTHM-MODEL-SPEC.md](RHYTHM-MODEL-SPEC.md)：RhythmGPT-1M 架构与 TS/Python 特征对齐规格
