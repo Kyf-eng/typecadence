@@ -31,7 +31,7 @@
 
 ### 方式二：GitHub Releases 离线安装（手动加载 / Manual Offline Install）
 
-1. 前往本仓库右侧 **Releases** 页面，下载最新发布的 `typecadence-v0.3.1-chrome-mv3.zip` 并解压到一个固定文件夹。
+1. 前往本仓库右侧 **Releases** 页面，下载最新发布的 `typecadence-v0.3.2-chrome-mv3.zip` 并解压到一个固定文件夹。
 2. 在 Chrome 地址栏打开 `chrome://extensions`，打开右上角 **「开发者模式」**。
 3. 点击左上角 **「加载已解压的扩展程序」**，选择刚刚解压出的文件夹（包含 `manifest.json` 的目录），即可在浏览器工具栏点击 **TypeCadence** 图标打开侧栏。
 
@@ -59,7 +59,7 @@ npm test
 npm run package
 ```
 
-`npm run package` 会先运行类型检查与 `esbuild` 打包至 `dist/`，校验产物完整性与零远程外链后，生成可直接用于加载和商店提审的 `release/typecadence-v0.3.1-chrome-mv3.zip`。
+`npm run package` 会先运行类型检查与 `esbuild` 打包至 `dist/`，校验产物完整性与零远程外链后，生成可直接用于加载和商店提审的 `release/typecadence-v0.3.2-chrome-mv3.zip`。
 
 ### 浏览器端到端测试与 ML 测试
 
