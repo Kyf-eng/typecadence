@@ -62,6 +62,7 @@ export interface RunCheckpoint {
 }
 
 export interface BreakpointSuggestion {
+  tabId: number;
   fileId: string;
   documentTab: string;
   draftRevision: string;
@@ -141,7 +142,9 @@ export type PanelAction = { type: 'panel'; action: 'state' | 'pause' | 'resume' 
   | { type: 'panel'; action: 'setPreferencesReviewed'; value: boolean }
   | { type: 'panel'; action: 'setPauseOnBlur'; value: boolean }
   | { type: 'panel'; action: 'setRhythmSettings'; settings: Partial<RhythmSettings> }
-  | { type: 'panel'; action: 'applyBreakpoint' | 'dismissBreakpoint' | 'clearStorage' };
+  | { type: 'panel'; action: 'applyBreakpoint'; tabId?: number | null }
+  | { type: 'panel'; action: 'dismissBreakpoint'; clearChecked?: boolean }
+  | { type: 'panel'; action: 'clearStorage' };
 
 export const PANEL_STATE = 'typingPanelState';
 export const GUARD_PORT = 'typing-page-guard';

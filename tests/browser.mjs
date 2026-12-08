@@ -993,9 +993,23 @@ try {
     assert.equal(sessionLeak.typingPanelQueue, undefined);
 
     await panel.reload();
-    await panel.waitForSelector('#draft');
+    await panel.waitForFunction(() => {
+      const draftEl = document.getElementById('draft');
+      const chips = document.querySelectorAll('#queue-pills .queue-chip');
+      return draftEl && draftEl.value === 'Second persisted item' && chips.length === 2;
+    });
     assert.equal(await panel.locator('#draft').inputValue(), 'Second persisted item');
     assert.equal(await panel.locator('#queue-pills .queue-chip').count(), 2);
+
+    // Preview toggle button should cleanly expand and collapse #sample
+    assert.equal(await panel.locator('#sample').isHidden(), true);
+    await panel.locator('#preview-toggle').click();
+    assert.equal(await panel.locator('#preview-toggle').getAttribute('aria-expanded'), 'true');
+    assert.equal(await panel.locator('#sample').isVisible(), true);
+    assert.equal(await panel.locator('#sample').textContent(), 'Second persisted item');
+    await panel.locator('#preview-toggle').click();
+    assert.equal(await panel.locator('#preview-toggle').getAttribute('aria-expanded'), 'false');
+    assert.equal(await panel.locator('#sample').isHidden(), true);
 
     // 2-click clear confirmation must require second click
     await panel.locator('#clear-draft-btn').click();

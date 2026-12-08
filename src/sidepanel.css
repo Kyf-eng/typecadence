@@ -499,33 +499,40 @@ textarea#draft[aria-invalid="true"] {
 
 .meta-row {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 6px 8px;
   flex-wrap: wrap;
 }
 
 .meta-actions {
   display: inline-flex;
-  align-items: flex-start;
+  align-items: center;
   justify-content: flex-end;
-  gap: 10px;
-  flex-wrap: wrap;
-}
-.meta-actions:has(.preview-details[open]) {
-  width: 100%;
-  justify-content: space-between;
-}
-.meta-actions:has(.preview-details[open]) .preview-details[open] {
-  width: 100%;
-  flex-basis: 100%;
+  gap: 6px;
+  margin-left: auto;
+  flex: 0 0 auto;
 }
 
-.danger-text {
+.meta-btn {
+  line-height: 1.25;
+}
+
+.clear-btn:enabled:hover {
+  border-color: var(--danger);
   color: var(--danger);
 }
-.danger-text:enabled:hover {
+.clear-btn.is-armed,
+.clear-btn.is-armed:enabled:hover {
+  background: var(--danger-bg);
+  border-color: var(--danger);
   color: var(--danger);
+}
+
+.preview-toggle[aria-expanded="true"] {
+  border-color: var(--accent);
+  color: var(--accent);
+  background: color-mix(in srgb, var(--accent) 10%, var(--surface-elevated));
 }
 
 .danger-outline {
@@ -546,24 +553,10 @@ textarea#draft[aria-invalid="true"] {
   font-variant-numeric: tabular-nums;
 }
 
-.preview-details {
-  font-size: 11.5px;
-  color: var(--muted);
-}
-.preview-details[open] {
-  width: 100%;
-}
-.preview-details summary {
-  cursor: pointer;
-  font-weight: 600;
-  color: var(--accent);
-  list-style: none;
-  text-align: right;
-}
-.preview-details summary::-webkit-details-marker { display: none; }
-.preview-details pre#sample {
-  margin: 6px 0 0;
+.preview-box {
+  margin: 0;
   padding: 9px 10px;
+  width: 100%;
   max-height: 160px;
   overflow: auto;
   border-radius: 7px;

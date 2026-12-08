@@ -439,9 +439,9 @@ test('detectDraftBreakpoint matches uncropped, smart-quote/NBSP, checkpoint-assi
   assert.equal(match.alreadyComplete, false);
   assert.equal(match.matchedCheckpoint, false);
 
-  // 2. Checkpoint enables short match on matching fileId/documentTab, ignored on different doc
+  // 2. Checkpoint enables short match on matching fileId/documentTab + finalText, ignored on different doc or draft
   const shortDraft = 'Short answer text.';
-  const shortCp = { fileId: 'doc-1', documentTab: 't.0', confirmedText: 'Short ' };
+  const shortCp = { fileId: 'doc-1', documentTab: 't.0', finalText: shortDraft, confirmedText: 'Short ' };
   const cpMatch = detectDraftBreakpoint({
     docLeft: 'Heading\nShort ',
     rawDraft: shortDraft,
@@ -454,6 +454,16 @@ test('detectDraftBreakpoint matches uncropped, smart-quote/NBSP, checkpoint-assi
   assert.equal(cpMatch.skipChars, 6);
   assert.equal(cpMatch.matchedCheckpoint, true);
 
+  const wrongDraft = detectDraftBreakpoint({
+    docLeft: 'Heading\nShort ',
+    rawDraft: 'Short completely different essay.',
+    draftMarkup: true,
+    checkpoint: shortCp,
+    fileId: 'doc-1',
+    documentTab: 't.0',
+  });
+  assert.equal(wrongDraft, null);
+
   const wrongDoc = detectDraftBreakpoint({
     docLeft: 'Heading\nShort ',
     rawDraft: shortDraft,
@@ -464,7 +474,7 @@ test('detectDraftBreakpoint matches uncropped, smart-quote/NBSP, checkpoint-assi
   });
   assert.equal(wrongDoc, null);
 
-  // 3. Cropped Braille window unique tail match
+  // 3. Cropped Braille window unique tail match (rejects non-cropped docs with differing opening)
   const longEssay = 'Introductory paragraph explaining the background in detail. ' +
     'Second unique section covering thermal equilibrium and radiative balance across continents. ' +
     'Final concluding remarks for the reader.';
@@ -478,7 +488,15 @@ test('detectDraftBreakpoint matches uncropped, smart-quote/NBSP, checkpoint-assi
   assert(croppedMatch);
   assert.equal(croppedMatch.skipChars, cutAt);
 
-  // 4. Ambiguous repeated pattern in cropped readback safely returns null
+  const differentOpening = 'Completely unrelated opening sentence in this document. ' +
+    'Final concluding remarks for the reader.';
+  assert.equal(detectDraftBreakpoint({
+    docLeft: differentOpening,
+    rawDraft: longEssay,
+    draftMarkup: true,
+  }), null);
+
+  // 4. Ambiguous repeated pattern in cropped readback safely returns null unless checkpoint disambiguates
   const repeated = 'Introductory sentence here. ' + 'Alpha bravo charlie delta echo. '.repeat(3);
   assert.equal(detectDraftBreakpoint({
     docLeft: 'Alpha bravo charlie delta echo. ',
@@ -495,6 +513,18 @@ test('detectDraftBreakpoint matches uncropped, smart-quote/NBSP, checkpoint-assi
   assert(doneMatch);
   assert.equal(doneMatch.alreadyComplete, true);
   assert.equal(doneMatch.remainingChars, 0);
+
+  // 6. Linear-time O(N + M) performance on 64k repeated-space input with trailing mismatch
+  const hugeSpaces = ' '.repeat(64_000);
+  const t0 = performance.now();
+  const hugeMatch = detectDraftBreakpoint({
+    docLeft: hugeSpaces + 'x',
+    rawDraft: hugeSpaces + 'y',
+    draftMarkup: false,
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(hugeMatch, null);
+  assert(elapsedMs < 250, `Expected linear-time <250ms, took ${elapsedMs}ms`);
 });
 
 test('sliceDraftAfterFinalChars preserves [[draft: ... => ...]] markup after breakpoint and conserves final preview', () => {

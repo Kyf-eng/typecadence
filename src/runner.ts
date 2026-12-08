@@ -82,6 +82,7 @@ interface PendingBatch {
   retried: boolean;
   partialDispatch: boolean;
   interrupted: boolean;
+  retryVetoed: boolean;
 }
 
 interface TimelineEvent {
@@ -154,6 +155,7 @@ export class ExtensionRunnerHost implements RunnerHost {
     const needsRestore = current.window.state === 'minimized';
     const needsFocus = needsRestore || !current.binding.page.visible || !current.window.focused;
     if (!needsFocus) return;
+    signal?.throwIfAborted();
 
     await chrome.windows.update(
       binding.windowId,
@@ -304,8 +306,9 @@ export class TypingRun {
         this.pending.mayRetry = false;
         this.pending.partialDispatch = false;
         this.pending.interrupted = false;
+        this.pending.retryVetoed = true;
       }
-    } else if (this.active && this.pending && !this.pending.retried) {
+    } else if (this.active && this.pending && !this.pending.retried && !this.pending.retryVetoed) {
       this.pending.interrupted = true;
     }
     if (!this.active) {
@@ -484,7 +487,7 @@ export class TypingRun {
     this.checkpoint();
 
     if (this.pending) {
-      await this.confirm(this.pending, resuming);
+      await this.confirm(this.pending, resuming && shouldFocusWindow);
     } else {
       const readInitialBody = () => this.verifyBody(this.plan.steps[this.confirmed]?.before ?? this.plan.text);
       let resynced = false;
@@ -492,7 +495,7 @@ export class TypingRun {
         try {
           return await readInitialBody();
         } catch (error) {
-          if (resuming && !resynced && error instanceof TypingError && error.kind === 'evidence') {
+          if (resuming && shouldFocusWindow && !resynced && error instanceof TypingError && error.kind === 'evidence') {
             resynced = true;
             await this.reader.resyncFocus().catch(() => undefined);
             this.record('重新同步编辑器焦点与无障碍树');
@@ -531,6 +534,7 @@ export class TypingRun {
         retried: false,
         partialDispatch: false,
         interrupted: false,
+        retryVetoed: false,
       };
       this.pending = pending;
       this.stage = '确认中';
@@ -790,9 +794,10 @@ export class TypingRun {
   }
 
   private tryReconcilePartialPrefix(pending: PendingBatch, snapshot: BodySnapshot): boolean {
+    if (pending.retryVetoed || pending.retried) return false;
     const { batch } = pending;
-    for (let m = batch.steps.length - 1; m >= 0; m--) {
-      const candidateInserted = m === 0 ? batch.before : batch.steps[m - 1]!.after;
+    for (let m = batch.steps.length - 1; m >= 1; m--) {
+      const candidateInserted = batch.steps[m - 1]!.after;
       const candidateLow = batchLowWatermark(this.anchor, batch.before, batch.steps.slice(0, m));
       const range = matchWindow(snapshot, this.anchor, candidateInserted, this.readWindow, batch.before, candidateLow);
       if (!range) continue;
@@ -828,9 +833,10 @@ export class TypingRun {
       pending.mayRetry = false;
       pending.partialDispatch = false;
       pending.interrupted = false;
+      pending.retryVetoed = true;
       throw this.confirmationError(pending, unconfirmed);
     }
-    if (!pending.mayRetry && !pending.partialDispatch && !pending.interrupted) {
+    if (pending.retryVetoed || (!pending.mayRetry && !pending.partialDispatch && !pending.interrupted)) {
       throw this.confirmationError(pending, unconfirmed);
     }
 
@@ -839,7 +845,7 @@ export class TypingRun {
     let stableReads = 0;
     for (let sample = 0; sample < retryReadCount; sample++) {
       await wait(retryReadInterval, this.controller.signal);
-      const read = await this.readPending(pending);
+      const read = await this.readPending(pending, false);
       if (!read) {
         this.options.publish({ message: runningMessage });
         return;
@@ -848,9 +854,10 @@ export class TypingRun {
         pending.mayRetry = false;
         pending.partialDispatch = false;
         pending.interrupted = false;
+        pending.retryVetoed = true;
         throw this.confirmationError(pending, read);
       }
-      if (!pending.mayRetry && !pending.partialDispatch && !pending.interrupted) {
+      if (pending.retryVetoed || (!pending.mayRetry && !pending.partialDispatch && !pending.interrupted)) {
         throw this.confirmationError(pending, read);
       }
       if (sameSnapshot(stableSnapshot, read.snapshot)) {
@@ -866,7 +873,7 @@ export class TypingRun {
 
     if (pending.partialDispatch || pending.interrupted) {
       if (this.tryReconcilePartialPrefix(pending, stableSnapshot)) return;
-      if (!pending.mayRetry || pending.retried) {
+      if (!pending.mayRetry || pending.retried || pending.retryVetoed) {
         pending.partialDispatch = false;
         pending.interrupted = false;
         throw this.confirmationError(pending, { snapshot: stableSnapshot });
@@ -885,10 +892,26 @@ export class TypingRun {
       pending.mayRetry = false;
       pending.partialDispatch = false;
       pending.interrupted = false;
+      pending.retryVetoed = true;
       throw this.confirmationError(pending, { snapshot: stableSnapshot });
     }
 
     const prefixLen = lowWatermark - this.anchor.left.length;
+    const actualInserted = batch.before.slice(0, prefixLen) + extracted.actualSlice;
+    const sameVisualPos = sameTextPosition(batch.before, actualInserted);
+    const caretOk = this.canvasPosition === undefined
+      ? stableSnapshot.canvasPosition === undefined
+      : (sameVisualPos
+          ? sameCanvasPosition(this.canvasPosition, stableSnapshot.canvasPosition, 2)
+          : stableSnapshot.canvasPosition !== undefined && stableSnapshot.canvasPosition !== this.canvasPosition);
+    if (!caretOk) {
+      pending.mayRetry = false;
+      pending.partialDispatch = false;
+      pending.interrupted = false;
+      pending.retryVetoed = true;
+      throw new TypingError('光标的页面位置与确认时不同。请回到原插入位置。', 'evidence');
+    }
+
     const expectedSlice = batch.after.slice(prefixLen);
     const beforeSlice = batch.before.slice(prefixLen);
     const plan = planBatchRecovery({
@@ -901,6 +924,7 @@ export class TypingRun {
       pending.mayRetry = false;
       pending.partialDispatch = false;
       pending.interrupted = false;
+      pending.retryVetoed = true;
       throw this.confirmationError(pending, { snapshot: stableSnapshot });
     }
 
@@ -947,7 +971,7 @@ export class TypingRun {
     let justResynced = false;
     do {
       justResynced = false;
-      last = await this.readPending(pending);
+      last = await this.readPending(pending, allowResync && !resynced);
       if (!last) return null;
       if (allowResync && !resynced && !last.snapshot && last.error?.kind === 'evidence') {
         resynced = true;
@@ -960,7 +984,7 @@ export class TypingRun {
     return last;
   }
 
-  private async readPending(pending: PendingBatch): Promise<UnconfirmedRead | null> {
+  private async readPending(pending: PendingBatch, allowUnreadable = false): Promise<UnconfirmedRead | null> {
     const { batch, lowWatermark } = pending;
     await this.verifyPage();
     let readError: TypingError | undefined;
@@ -994,11 +1018,12 @@ export class TypingRun {
       }
       return null;
     }
-    if (readError?.kind === 'conversion' ||
+    if ((!current && !allowUnreadable) || readError?.kind === 'conversion' ||
         (current && extractBatchActualSlice(current, this.anchor, batch.before, lowWatermark, this.readWindow) === undefined)) {
       pending.mayRetry = false;
       pending.partialDispatch = false;
       pending.interrupted = false;
+      pending.retryVetoed = true;
     }
     return { snapshot: current, error: readError };
   }

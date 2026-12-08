@@ -1,5 +1,5 @@
 import { DebuggerSession } from './debugger.ts';
-import { extractCursorContext } from './queue.ts';
+import { activeQueueItem, extractCursorContext, normalizeQueueState } from './queue.ts';
 import { HeuristicRhythmProvider, PlanRhythmProvider } from './rhythm.ts';
 import type { RhythmProvider } from './rhythm.ts';
 import { OffscreenOnnxRhythmProvider } from './rhythm-offscreen.ts';
@@ -179,6 +179,7 @@ function computeBreakpoint(anchor: Anchor, binding: Binding, currentDraft: Draft
   });
   if (!match) return null;
   return {
+    tabId: binding.tabId,
     fileId: binding.fileId,
     documentTab: binding.documentTab,
     draftRevision: currentDraft.revision,
@@ -494,11 +495,18 @@ function start(tabId: number | null, input: Draft, preferencesReviewed: boolean)
   run.start();
 }
 
-function applyBreakpoint() {
+async function applyBreakpoint(requestTabId?: number | null) {
   if (run || returning || readingContext || view.phase === 'checking') return;
   const bp = view.breakpoint;
   if (!bp || bp.alreadyComplete || bp.skipChars <= 0 || bp.draftRevision !== draft.revision) {
     publish({ breakpoint: null });
+    return;
+  }
+  if (requestTabId !== undefined && requestTabId !== null && requestTabId !== bp.tabId) {
+    publish({
+      breakpoint: null,
+      message: '当前标签页与断点所属文档不一致，已取消续打。请重新检查光标位置。',
+    });
     return;
   }
   const draftMarkup = draft.draftMarkup ?? (!draft.fixture && !draft.linear);
@@ -520,10 +528,27 @@ function applyBreakpoint() {
     fixture: false,
     revision: crypto.randomUUID(),
   };
-  saveDraft(nextDraft);
-  saveRunCheckpoint(undefined);
+  draft = nextDraft;
+  runCheckpoint = undefined;
 
-  if (checked && view.phase === 'ready' && checked.binding.fileId === bp.fileId && checked.binding.documentTab === bp.documentTab) {
+  const localStored = await chrome.storage.local.get(PANEL_QUEUE).catch(() => ({} as Record<string, unknown>));
+  const localUpdates: Record<string, unknown> = { [PANEL_DRAFT]: nextDraft };
+  if (localStored[PANEL_QUEUE]) {
+    const queue = normalizeQueueState(localStored[PANEL_QUEUE]);
+    if (queue.mode === 'queue') {
+      const active = activeQueueItem(queue);
+      active.text = nextDraft.text;
+      active.status = 'pending';
+      localUpdates[PANEL_QUEUE] = queue;
+    }
+  }
+  await Promise.all([
+    chrome.storage.local.set(localUpdates).catch(() => undefined),
+    chrome.storage.local.remove(RUN_CHECKPOINT).catch(() => undefined),
+  ]);
+
+  if (checked && view.phase === 'ready' && checked.binding.tabId === bp.tabId &&
+      checked.binding.fileId === bp.fileId && checked.binding.documentTab === bp.documentTab) {
     try {
       const plan = compileText(nextDraft.text, {
         fixture: false,
@@ -618,8 +643,24 @@ async function route(request: PanelAction): Promise<PanelState> {
     case 'resume': run?.resume(); break;
     case 'stop': run?.stop(); break;
     case 'return': await returnToOriginalWindow(); break;
-    case 'applyBreakpoint': applyBreakpoint(); break;
-    case 'dismissBreakpoint': publish({ breakpoint: null }); break;
+    case 'applyBreakpoint': await applyBreakpoint(request.tabId); break;
+    case 'dismissBreakpoint': {
+      if (request.clearChecked && !run) {
+        checked = undefined;
+        publish({
+          phase: 'idle',
+          checkedTabId: null,
+          checkedRevision: null,
+          total: 0,
+          plannedBackspaces: 0,
+          breakpoint: null,
+          message: '已标记本题完成。可切换到下一题或清空草稿。',
+        });
+      } else {
+        publish({ breakpoint: null });
+      }
+      break;
+    }
     case 'clearStorage': await clearStorage(); break;
     case 'setPreferencesReviewed': {
       const reviewed = request.value === true;

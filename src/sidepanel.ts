@@ -90,7 +90,9 @@ const windowNote = element<HTMLParagraphElement>('window-note');
 const textarea = element<HTMLTextAreaElement>('draft');
 const fixture = element<HTMLButtonElement>('fixture');
 const preview = element<HTMLPreElement>('sample');
+const previewToggle = element<HTMLButtonElement>('preview-toggle');
 const clearDraftBtn = element<HTMLButtonElement>('clear-draft-btn');
+const clearDraftLabel = element<HTMLSpanElement>('clear-draft-label');
 const clearStorageBtn = element<HTMLButtonElement>('clear-storage-btn');
 const breakpointStrip = element<HTMLDivElement>('breakpoint-strip');
 const breakpointTitle = element<HTMLSpanElement>('breakpoint-title');
@@ -160,6 +162,7 @@ let clearDraftConfirmTimer: ReturnType<typeof setTimeout> | undefined;
 let clearStorageConfirmTimer: ReturnType<typeof setTimeout> | undefined;
 let clearDraftArmed = false;
 let clearStorageArmed = false;
+let previewOpen = false;
 
 function estimateSeconds(chars: number, targetWpm: number, rev: RevisionLevel, isFixture: boolean): number {
   if (chars <= 0) return 0;
@@ -201,12 +204,19 @@ function saveQueue(next: PanelQueueState) {
   });
 }
 
+function setPreviewOpen(open: boolean) {
+  previewOpen = open;
+  preview.hidden = !open;
+  previewToggle.setAttribute('aria-expanded', String(open));
+}
+
 function resetClearConfirm(which: 'draft' | 'storage') {
   if (which === 'draft') {
     clearDraftArmed = false;
     clearTimeout(clearDraftConfirmTimer);
     clearDraftConfirmTimer = undefined;
-    clearDraftBtn.textContent = '清空';
+    clearDraftLabel.textContent = '清空';
+    clearDraftBtn.classList.remove('is-armed');
   } else {
     clearStorageArmed = false;
     clearTimeout(clearStorageConfirmTimer);
@@ -235,11 +245,14 @@ async function performClearAllStorage() {
   queuePending++;
   editPending++;
   try {
-    queueState = createDefaultQueueState('single');
-    hiddenSinglePrompt = false;
-    lastPromptSnippetSeen = '';
-    showDraft(EMPTY_DRAFT);
-    await send({ type: 'panel', action: 'clearStorage' });
+    const nextState = await send({ type: 'panel', action: 'clearStorage' });
+    if (nextState?.phase === 'idle' && nextState.message === '已清空本机保存的草稿、队列与断点记录。') {
+      queueState = createDefaultQueueState('single');
+      hiddenSinglePrompt = false;
+      lastPromptSnippetSeen = '';
+      setPreviewOpen(false);
+      showDraft(EMPTY_DRAFT);
+    }
   } finally {
     queuePending--;
     editPending--;
@@ -394,7 +407,8 @@ function renderQueueUI() {
 
 function renderBreakpointUI(state: PanelState, locked: boolean) {
   const bp = state.breakpoint;
-  const show = Boolean(bp && !locked && bp.draftRevision === draft.revision);
+  const tabMatches = activeDocId === null || bp?.tabId === activeDocId;
+  const show = Boolean(bp && !locked && bp.draftRevision === draft.revision && tabMatches);
   breakpointStrip.hidden = !show;
   if (!show || !bp) return;
 
@@ -709,16 +723,14 @@ dismissBreakpointBtn.onclick = () => void send({ type: 'panel', action: 'dismiss
 
 applyBreakpointBtn.onclick = async () => {
   if (textarea.readOnly) return;
-  const nextState = await send({ type: 'panel', action: 'applyBreakpoint' });
-  const stored = await chrome.storage.local.get(PANEL_DRAFT).catch(() => ({} as Record<string, unknown>));
+  const nextState = await send({ type: 'panel', action: 'applyBreakpoint', tabId: activeDocId });
+  const stored = await chrome.storage.local.get([PANEL_DRAFT, PANEL_QUEUE]).catch(() => ({} as Record<string, unknown>));
+  if (stored[PANEL_QUEUE]) {
+    queueState = normalizeQueueState(stored[PANEL_QUEUE]);
+    renderQueueUI();
+  }
   const syncedDraft = (stored[PANEL_DRAFT] as Draft | undefined) ?? draft;
   if (syncedDraft.revision !== draft.revision || syncedDraft.text !== draft.text) {
-    if (queueState.mode === 'queue' && syncedDraft.revision && syncedDraft.text !== activeQueueItem(queueState).text) {
-      const current = activeQueueItem(queueState);
-      current.text = syncedDraft.text;
-      current.status = 'pending';
-      saveQueue({ ...queueState, items: [...queueState.items] });
-    }
     showDraft(syncedDraft);
   }
   if (nextState) render(nextState);
@@ -728,17 +740,29 @@ markDoneBreakpointBtn.onclick = () => {
   if (textarea.readOnly || queueState.mode !== 'queue') return;
   const current = activeQueueItem(queueState);
   current.status = 'done';
-  saveQueue({ ...queueState, items: [...queueState.items] });
+  const updatedQueue = { ...queueState, items: [...queueState.items] };
+  const nextItem = nextPendingQueueItem(updatedQueue);
+  if (nextItem) {
+    const selected = selectQueueItem(updatedQueue, nextItem.id);
+    saveQueue(selected);
+    renderQueueUI();
+    void send({ type: 'panel', action: 'dismissBreakpoint' });
+    void editText(nextItem.text, false);
+    return;
+  }
+  saveQueue(updatedQueue);
   renderQueueUI();
-  void send({ type: 'panel', action: 'dismissBreakpoint' });
-  if (view) render(view);
+  void send({ type: 'panel', action: 'dismissBreakpoint', clearChecked: true });
 };
+
+previewToggle.onclick = () => setPreviewOpen(!previewOpen);
 
 clearDraftBtn.onclick = () => {
   if (textarea.readOnly) return;
   if (!clearDraftArmed) {
     clearDraftArmed = true;
-    clearDraftBtn.textContent = queueState.items.length > 1 ? '确认全部清空？' : '确认清空？';
+    clearDraftLabel.textContent = queueState.items.length > 1 ? '确认全部清空？' : '确认清空？';
+    clearDraftBtn.classList.add('is-armed');
     clearTimeout(clearDraftConfirmTimer);
     clearDraftConfirmTimer = setTimeout(() => resetClearConfirm('draft'), 3000);
     return;
@@ -851,12 +875,6 @@ chrome.storage.onChanged.addListener((changes, area) => {
   }
   if (PANEL_DRAFT in changes && !editPending) {
     const nextDraft = (changes[PANEL_DRAFT].newValue as Draft | undefined) ?? EMPTY_DRAFT;
-    if (queueState.mode === 'queue' && nextDraft.revision && nextDraft.text !== activeQueueItem(queueState).text) {
-      const current = activeQueueItem(queueState);
-      current.text = nextDraft.text;
-      current.status = 'pending';
-      saveQueue({ ...queueState, items: [...queueState.items] });
-    }
     showDraft(nextDraft);
   }
 });

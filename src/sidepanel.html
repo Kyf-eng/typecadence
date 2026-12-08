@@ -73,13 +73,22 @@
           <div class="meta-row">
             <p id="text-count" class="meta-line"></p>
             <div class="meta-actions">
-              <button id="clear-draft-btn" class="text-btn danger-text" type="button" hidden>清空</button>
-              <details id="preview-details" class="preview-details">
-                <summary>改写预览</summary>
-                <pre id="sample"></pre>
-              </details>
+              <button id="clear-draft-btn" class="outline-btn compact-btn meta-btn clear-btn" type="button" hidden>
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M2.5 4.5h11M6 4.5V3h4v1.5M4.5 4.5l.7 8.5h5.6l.7-8.5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/>
+                </svg>
+                <span id="clear-draft-label">清空</span>
+              </button>
+              <button id="preview-toggle" class="outline-btn compact-btn meta-btn preview-toggle" type="button" aria-expanded="false" aria-controls="sample">
+                <svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                  <path d="M1.5 8s2.4-4 6.5-4 6.5 4 6.5 4-2.4 4-6.5 4-6.5-4-6.5-4Z" stroke="currentColor" stroke-width="1.4" stroke-linejoin="round"/>
+                  <circle cx="8" cy="8" r="1.75" stroke="currentColor" stroke-width="1.4"/>
+                </svg>
+                <span>改写预览</span>
+              </button>
             </div>
           </div>
+          <pre id="sample" class="preview-box" hidden></pre>
           <p id="text-issue" class="issue-banner" role="status" hidden></p>
           <p id="fixture-note" class="fixture-banner" hidden>已加载 39 键回归夹具，编辑文本会切回自定义输入。</p>
         </div>

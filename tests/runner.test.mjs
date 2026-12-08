@@ -15,6 +15,7 @@ function createFakeEnvironment(initialText = 'Before ', initialCaret = 7, option
   let focusWindowCalls = 0;
   let resyncCalls = 0;
   let failReadUntilResync = false;
+  let transientUnreadableReads = options.transientUnreadableReads ?? 0;
   let readDriftPx = 0;
   const detachListeners = new Set();
   const keyEvents = [];
@@ -87,6 +88,10 @@ function createFakeEnvironment(initialText = 'Before ', initialCaret = 7, option
           }
           return { result: { objectId: 'editor-1' } };
         case 'Runtime.callFunctionOn':
+          if (transientUnreadableReads > 0) {
+            transientUnreadableReads--;
+            return { result: { value: { problem: 'mode' } } };
+          }
           return { result: { value: currentReadValue() } };
         case 'Accessibility.getPartialAXTree': {
           const snapshot = currentReadValue();
@@ -280,30 +285,43 @@ test('TypingRun completes a full run via injected RunnerHost and CdpClient with 
 
 test('TypingRun supports pause/resume across batches and handles external debugger detach through RunnerHost', async () => {
   const typed = [];
-  const env = createFakeEnvironment('', 0, {
+  let env;
+  let handleRef;
+  let pausedOnce = false;
+  let detachedOnce = false;
+  env = createFakeEnvironment('', 0, {
+    beforeKeyDispatch(params) {
+      if (!detachedOnce && params.type === 'keyDown' && params.key === 'D') {
+        detachedOnce = true;
+        env.client.emitDetach('target_closed');
+      }
+    },
     onKeyDown(ch) {
       typed.push(ch);
     },
   });
   const plan = compileText('AB CD', { linear: true });
 
-  const handle = runTyping(env, plan, new FixedRhythmProvider(15, 5));
-  handle.runner.start();
-  await waitFor(() => handle.latest().confirmed === 3); // Batch 1: 'AB '
-  handle.runner.pause();
-  await waitFor(() => handle.latest().phase === 'paused');
+  handleRef = runTyping(env, plan, new FixedRhythmProvider(30, 10), {
+    onProgress(progress) {
+      if (!pausedOnce && progress.confirmed === 3) {
+        pausedOnce = true;
+        handleRef.runner.pause();
+      }
+    },
+  });
+  handleRef.runner.start();
+  await waitFor(() => handleRef.latest().phase === 'paused');
   assert.equal(env.text, 'AB ');
 
-  handle.runner.resume();
-  await waitFor(() => handle.latest().sent >= 4);
-  env.client.emitDetach('target_closed');
-  await waitFor(() => handle.latest().phase === 'paused' || handle.latest().phase === 'reconcile');
-  assert.match(handle.latest().message, /调试器已断开/);
+  handleRef.runner.resume();
+  await waitFor(() => handleRef.latest().phase === 'paused' || handleRef.latest().phase === 'reconcile');
+  assert.match(handleRef.latest().message, /调试器已断开/);
   assert.equal(env.guarded, false);
 
-  handle.runner.resume();
-  await handle.done;
-  assert.equal(handle.latest().phase, 'complete');
+  handleRef.runner.resume();
+  await handleRef.done;
+  assert.equal(handleRef.latest().phase, 'complete');
   assert.equal(env.text, 'AB CD');
   assert.deepEqual(typed, ['A', 'B', ' ', 'C', 'D']);
 });
@@ -566,17 +584,21 @@ test('TypingRun detaches debugger on pause, calls host.focusWindow on resume, an
   const progressEvents = [];
   const env = createFakeEnvironment('', 0);
   const plan = compileText('AB CD', { linear: true });
+  let handle;
+  let pausedOnce = false;
 
-  const handle = runTyping(env, plan, new FixedRhythmProvider(15, 5), {
+  handle = runTyping(env, plan, new FixedRhythmProvider(30, 10), {
     pauseOnBlur: true,
     onProgress(progress) {
       progressEvents.push(progress);
+      if (!pausedOnce && progress.confirmed === 3) {
+        pausedOnce = true;
+        env.setFocused(false);
+        handle.runner.pause();
+      }
     },
   });
   handle.runner.start();
-  await waitFor(() => handle.latest().confirmed === 3);
-  env.setFocused(false);
-  handle.runner.pause();
   await waitFor(() => handle.latest().phase === 'paused');
   assert.equal(env.attached, false, 'Pause must detach debugger session cleanly');
 
@@ -678,10 +700,12 @@ test('TypingRun resyncs focus/AX once on resume when editor focus temporarily dr
 
 test('TypingRun tolerates <= 2px canvasPosition drift between batches while rejecting > 2px drift', async () => {
   const envOk = createFakeEnvironment('Hi', 2, { braille: true });
-  const handleOk = runTyping(envOk, compileText(' AB', { linear: true }), new FixedRhythmProvider(5, 5));
+  const handleOk = runTyping(envOk, compileText(' AB', { linear: true }), new FixedRhythmProvider(20, 5), {
+    onProgress(progress) {
+      if (progress.confirmed === 1) envOk.setReadDriftPx(2); // Simulate +2px render jitter before batch 2
+    },
+  });
   handleOk.runner.start();
-  await waitFor(() => handleOk.latest().confirmed === 1); // Batch 1: ' '
-  envOk.setReadDriftPx(2); // Simulate +2px render jitter
   await handleOk.done;
   assert.equal(handleOk.latest().phase, 'complete');
   assert.equal(envOk.text, 'Hi AB');
@@ -691,12 +715,98 @@ test('TypingRun tolerates <= 2px canvasPosition drift between batches while reje
     braille: true,
     getReadDriftPx: () => drift,
   });
-  const handleBad = runTyping(envBad, compileText(' AB', { linear: true }), new FixedRhythmProvider(5, 5));
+  const handleBad = runTyping(envBad, compileText(' AB', { linear: true }), new FixedRhythmProvider(20, 5), {
+    onProgress(progress) {
+      if (progress.confirmed === 1) drift = 4; // >2px shift without typing must fail verification
+    },
+  });
   handleBad.runner.start();
-  await waitFor(() => handleBad.latest().confirmed === 1);
-  drift = 4; // >2px shift without typing must fail verification
   await waitFor(() => handleBad.latest().phase === 'reconcile');
   assert.match(handleBad.latest().message, /光标的页面位置/);
   handleBad.runner.stop();
   await handleBad.done;
+});
+
+test('TypingRun enforces single retry budget across suppressed-key pause/resume, 90px caret shift, and unreadable ordinary reads', async () => {
+  const { TypingError } = await import('../src/shared.ts');
+
+  // 1. Suppressed single key paused mid-confirmation gets at most 1 retry (2 keydowns total, not 3)
+  let suppressedEnv;
+  let pausedOnce = false;
+  suppressedEnv = createFakeEnvironment('', 0, {
+    dropPredicate: () => true,
+    onKeyEvent(entry) {
+      if (!pausedOnce && entry.type === 'keyUp' && entry.key === 'x') {
+        pausedOnce = true;
+        suppressedEnv.triggerGuardFault(new TypingError('文档页面进入隐藏或冻结状态。', 'environment'));
+      }
+    },
+  });
+  const suppressedHandle = runTyping(suppressedEnv, compileText('x', { linear: true }), new FixedRhythmProvider(10, 5));
+  suppressedHandle.runner.start();
+  await waitFor(() => suppressedHandle.latest().phase === 'paused' || suppressedHandle.latest().phase === 'reconcile');
+  suppressedHandle.runner.resume();
+  await waitFor(() => suppressedHandle.latest().phase === 'reconcile');
+  assert.equal(suppressedHandle.latest().retries, 1);
+  assert.equal(suppressedEnv.keyEvents.filter((e) => e.type === 'keyDown' && e.key === 'x').length, 2);
+  suppressedHandle.runner.stop();
+  await suppressedHandle.done;
+
+  // 2. Dropped key with 90px caret shift blocks recovery before dispatching any retry
+  let shiftEnv;
+  let shiftTriggered = false;
+  shiftEnv = createFakeEnvironment('Hi', 2, {
+    braille: true,
+    dropPredicate: () => true,
+    onKeyEvent(entry) {
+      if (!shiftTriggered && entry.type === 'keyUp' && entry.key === 'x') {
+        shiftTriggered = true;
+        shiftEnv.setReadDriftPx(90);
+        shiftEnv.triggerGuardFault(new TypingError('文档页面进入隐藏或冻结状态。', 'environment'));
+      }
+    },
+  });
+  const shiftHandle = runTyping(shiftEnv, compileText('x', { linear: true }), new FixedRhythmProvider(10, 5));
+  shiftHandle.runner.start();
+  await waitFor(() => shiftHandle.latest().phase === 'paused' || shiftHandle.latest().phase === 'reconcile');
+  shiftHandle.runner.resume();
+  await waitFor(() => shiftHandle.latest().phase === 'reconcile');
+  assert.equal(shiftHandle.latest().retries, 0);
+  assert.equal(shiftEnv.keyEvents.filter((e) => e.type === 'keyDown').length, 1);
+  shiftHandle.runner.stop();
+  await shiftHandle.done;
+
+  // 3. Ordinary confirmation with initial unreadable 'mode' observations vetoes retry even if text becomes readable
+  let unreadableBeforeConfirm = 0;
+  const ordinaryEnv = createFakeEnvironment('', 0, {
+    dropOnce: 'x',
+    beforeKeyDispatch() {
+      unreadableBeforeConfirm++;
+    },
+    transientUnreadableReads: 0,
+  });
+  // Inject transient mode failure right after key 'x' dispatches on first confirm
+  const origSend = ordinaryEnv.host.createCdpClient().sendCommand;
+  let dispatchedX = false;
+  let modeReads = 2;
+  const wrappedClient = {
+    ...ordinaryEnv.host.createCdpClient(),
+    async sendCommand(method, params) {
+      if (method === 'Input.dispatchKeyEvent' && params?.key === 'x') dispatchedX = true;
+      if (dispatchedX && method === 'Runtime.callFunctionOn' && modeReads > 0) {
+        modeReads--;
+        return { result: { value: { problem: 'mode' } } };
+      }
+      return origSend(method, params);
+    },
+  };
+  ordinaryEnv.host.createCdpClient = () => wrappedClient;
+  const ordinaryHandle = runTyping(ordinaryEnv, compileText('x', { linear: true }), new FixedRhythmProvider(10, 5));
+  ordinaryHandle.runner.start();
+  await waitFor(() => ordinaryHandle.latest().phase === 'reconcile');
+  assert.equal(ordinaryHandle.latest().retries, 0);
+  assert.equal(ordinaryEnv.keyEvents.filter((e) => e.type === 'keyDown').length, 1);
+  ordinaryHandle.runner.stop();
+  await ordinaryHandle.done;
+  assert(unreadableBeforeConfirm >= 1);
 });

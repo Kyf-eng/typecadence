@@ -750,26 +750,12 @@ export interface BreakpointMatch {
   afterHead: string;
 }
 
-function isBreakpointCharMatch(docChar: string | undefined, draftChar: string | undefined): boolean {
-  if (docChar === draftChar) return true;
-  if (docChar === '\u00a0' && draftChar === ' ') return true;
-  return isSmartQuoteMatch(docChar, draftChar);
-}
-
-function matchesEquivSlice(
-  docText: string,
-  docStart: number,
-  draftText: string,
-  draftStart: number,
-  length: number,
-): boolean {
-  if (docStart < 0 || draftStart < 0 || docStart + length > docText.length || draftStart + length > draftText.length) {
-    return false;
-  }
-  for (let i = 0; i < length; i++) {
-    if (!isBreakpointCharMatch(docText[docStart + i], draftText[draftStart + i])) return false;
-  }
-  return true;
+function canonicalizeBreakpointDoc(docLeft: string): string {
+  return docLeft
+    .replace(/\r\n?/g, '\n')
+    .replace(/\u00a0/g, ' ')
+    .replace(/[\u201c\u201d]/g, '"')
+    .replace(/[\u2018\u2019]/g, "'");
 }
 
 function buildBreakpointMatch(finalText: string, skipChars: number, matchedCheckpoint: boolean): BreakpointMatch {
@@ -791,12 +777,12 @@ export function detectDraftBreakpoint(options: {
   docLeft: string;
   rawDraft: string;
   draftMarkup: boolean;
-  checkpoint?: { fileId: string; documentTab: string; confirmedText: string } | null;
+  checkpoint?: { fileId: string; documentTab: string; finalText?: string; confirmedText: string } | null;
   fileId?: string;
   documentTab?: string;
 }): BreakpointMatch | null {
-  const docLeft = options.docLeft.replace(/\r\n?/g, '\n');
-  if (!docLeft) return null;
+  const canonDoc = canonicalizeBreakpointDoc(options.docLeft);
+  if (!canonDoc) return null;
 
   const inspected = inspectText(options.rawDraft);
   if (inspected.issue || !inspected.text) return null;
@@ -818,54 +804,71 @@ export function detectDraftBreakpoint(options: {
     options.documentTab &&
     cp.fileId === options.fileId &&
     cp.documentTab === options.documentTab &&
+    cp.finalText === finalText &&
     cp.confirmedText.length > 0 &&
     finalText.startsWith(cp.confirmedText),
   );
   const cpLen = sameDocCp ? cp!.confirmedText.length : 0;
 
-  // Case A: Direct prefix-suffix overlap (uncropped readback before caret)
-  for (let k = Math.min(docLeft.length, finalText.length); k >= 1; k--) {
-    if (!matchesEquivSlice(docLeft, docLeft.length - k, finalText, 0, k)) continue;
-    const checkpointEligible = sameDocCp && k >= Math.max(4, Math.min(cpLen, docLeft.length));
-    const fullShortDraft = k === finalText.length && k >= 8;
-    const boundaryOk = k >= 24 || docLeft.length === k || !/[a-zA-Z0-9]/.test(docLeft[docLeft.length - k - 1]!);
-    const longOverlap = k >= 16 && finalText.slice(0, k).replace(/\s+/g, '').length >= 8 && boundaryOk;
-    if (checkpointEligible || fullShortDraft || longOverlap) {
-      return buildBreakpointMatch(finalText, k, sameDocCp && k >= cpLen);
+  // Case A (cropped / full internal match): check whether ALL of canonDoc appears contiguously inside finalText.
+  if (canonDoc.length >= 24 && canonDoc.length <= finalText.length && canonDoc.replace(/\s+/g, '').length >= 16) {
+    const croppedEndOffsets: number[] = [];
+    let searchFrom = 0;
+    while (searchFrom <= finalText.length - canonDoc.length) {
+      const pos = finalText.indexOf(canonDoc, searchFrom);
+      if (pos === -1) break;
+      croppedEndOffsets.push(pos + canonDoc.length);
+      searchFrom = pos + 1;
+    }
+    if (croppedEndOffsets.length === 1) {
+      const endOffset = croppedEndOffsets[0]!;
+      return buildBreakpointMatch(finalText, endOffset, sameDocCp && endOffset === cpLen);
+    }
+    if (croppedEndOffsets.length > 1) {
+      if (sameDocCp && croppedEndOffsets.includes(cpLen)) {
+        return buildBreakpointMatch(finalText, cpLen, true);
+      }
+      if (sameDocCp) {
+        const afterCp = croppedEndOffsets.filter((offset) => offset > cpLen);
+        if (afterCp.length === 1) {
+          return buildBreakpointMatch(finalText, afterCp[0]!, false);
+        }
+      }
+      return null;
     }
   }
 
-  // Case B: Cropped Braille window unique tail match
-  if (docLeft.length >= 24) {
-    const tailLen = Math.min(docLeft.length, 32);
-    const tailSlice = docLeft.slice(docLeft.length - tailLen);
-    if (tailSlice.replace(/\s+/g, '').length >= 16 && finalText.length >= tailLen) {
-      const matches: number[] = [];
-      for (let pos = 0; pos <= finalText.length - tailLen; pos++) {
-        if (matchesEquivSlice(docLeft, docLeft.length - tailLen, finalText, pos, tailLen)) {
-          matches.push(pos);
-          if (matches.length > 1) break;
-        }
-      }
-      if (matches.length === 1) {
-        const matchPos = matches[0]!;
-        const endOffset = matchPos + tailLen;
-        let matchedSpan = tailLen;
-        while (
-          matchedSpan < docLeft.length &&
-          matchedSpan < endOffset &&
-          isBreakpointCharMatch(docLeft[docLeft.length - 1 - matchedSpan], finalText[endOffset - 1 - matchedSpan])
-        ) {
-          matchedSpan++;
-        }
-        if (
-          matchedSpan === docLeft.length ||
-          matchedSpan >= 32 ||
-          (sameDocCp && endOffset === cpLen && matchedSpan >= 24)
-        ) {
-          return buildBreakpointMatch(finalText, endOffset, sameDocCp && endOffset === cpLen);
-        }
-      }
+  // Case B (linear-time KMP): longest suffix of canonDoc matching a prefix of finalText.
+  const m = finalText.length;
+  const lps = new Int32Array(m);
+  for (let i = 1, len = 0; i < m; ) {
+    if (finalText[i] === finalText[len]) {
+      lps[i++] = ++len;
+    } else if (len > 0) {
+      len = lps[len - 1]!;
+    } else {
+      lps[i++] = 0;
+    }
+  }
+  const nonWsPrefix = new Int32Array(m + 1);
+  for (let i = 0; i < m; i++) {
+    nonWsPrefix[i + 1] = nonWsPrefix[i]! + (/\s/.test(finalText[i]!) ? 0 : 1);
+  }
+  const tail = canonDoc.length > m ? canonDoc.slice(canonDoc.length - m) : canonDoc;
+  let q = 0;
+  for (let i = 0; i < tail.length; i++) {
+    const ch = tail[i]!;
+    while (q > 0 && finalText[q] !== ch) q = lps[q - 1]!;
+    if (finalText[q] === ch) q++;
+  }
+
+  for (let k = q; k > 0; k = lps[k - 1]!) {
+    const checkpointEligible = sameDocCp && k >= Math.max(4, Math.min(cpLen, canonDoc.length));
+    const fullShortDraft = k === m && k >= 8;
+    const boundaryOk = k >= 24 || canonDoc.length === k || !/[a-zA-Z0-9]/.test(canonDoc[canonDoc.length - k - 1]!);
+    const longOverlap = k >= 16 && nonWsPrefix[k]! >= 8 && boundaryOk;
+    if (checkpointEligible || fullShortDraft || longOverlap) {
+      return buildBreakpointMatch(finalText, k, sameDocCp && k >= cpLen);
     }
   }
 

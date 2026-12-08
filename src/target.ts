@@ -124,8 +124,7 @@ export class PageGuard {
             const state = message.state as PageState;
             const doc = docsLocation(state.url);
             if (state.instance !== binding.page.instance ||
-                doc?.fileId !== binding.fileId || doc.documentTab !== binding.documentTab ||
-                state.documentTabMarker !== binding.page.documentTabMarker) {
+                doc?.fileId !== binding.fileId || doc.documentTab !== binding.documentTab) {
               this.close();
               reject(new TypingError('未能在原文档页面启用防误触保护。', 'binding'));
               return;
@@ -133,6 +132,11 @@ export class PageGuard {
             if (state.ambiguousTab) {
               this.close();
               reject(new TypingError('暂时无法确认 Docs 当前分頁。请回到正文并重新核对。', 'evidence'));
+              return;
+            }
+            if (state.documentTabMarker !== binding.page.documentTabMarker) {
+              this.close();
+              reject(new TypingError('未能在原文档页面启用防误触保护。', 'binding'));
               return;
             }
             if (!state.visible) {
