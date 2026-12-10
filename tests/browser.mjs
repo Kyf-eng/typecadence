@@ -1029,7 +1029,7 @@ try {
   await run('breakpoint detection and one-click applyBreakpoint conserve full draft with smart quotes and markup', async () => withHeuristic(async () => {
     await command('clearStorage');
     const fixture = await openFixture('breakpoint-resume', {
-      iframe: 'canvas', editable: true, brailleParagraphs: true, empty: true, smartQuotes: true,
+      iframe: 'canvas', editable: true, brailleParagraphs: true, collapseWhitespace: true, empty: true, smartQuotes: true,
     });
     const rawDraft = 'First sentence with "smart quotes" and spaces. Second [[draft: rough words => clear words]] end.';
     const existingText = 'First sentence with \u201Csmart quotes\u201D and\u00a0';
@@ -1094,6 +1094,525 @@ try {
     await command('clearStorage');
     await finishFixture(fixture);
   }));
+
+  await run('Braille cursor boundary 1-2 trailing spaces normalize NBSP <-> space without deadlock under collapseWhitespace', async () => withHeuristic(async () => {
+    for (const [name, initial] of [
+      ['braille-boundary-1ws', 'questions.\u00a0'],
+      ['braille-boundary-2ws', 'questions. \u00a0'],
+    ]) {
+      const fixture = await openFixture(name, {
+        iframe: 'canvas',
+        editable: true,
+        brailleParagraphs: true,
+        collapseWhitespace: true,
+        normalizeBoundaryNbsp: true,
+        initialText: initial,
+        caretAtInitialEnd: true,
+      });
+      const text = 'We proceed cleanly.';
+      await startFixture(fixture, { text, fixture: false, linear: true, revision: name });
+      const done = await phase('complete');
+      assert.equal(done.confirmed, text.length, JSON.stringify(done));
+      const finalLine = (await editor(fixture).evaluate((el) => el.firstElementChild.textContent)).replace(/\u00a0/g, ' ');
+      assert.equal(finalLine, initial.replace(/\u00a0/g, ' ') + text);
+      await assertReleased(fixture);
+      await finishFixture(fixture);
+    }
+  }));
+
+  await run('pinned footer smart L2 breakpoint one-click startFromBreakpoint, cursorInMiddle warning, and complete badge', async () => withHeuristic(async () => {
+    await command('clearStorage');
+    const fullEssay = 'Local neural timing keeps inference private inside Chrome.\n' +
+      'Each batch verifies against the live accessibility tree safely.';
+    const prefillWithTypos = 'Prompt: Explain local inference.\n' +
+      'Local nurral timing keeps inference private inside Chrome.\n' +
+      'Each batch verifis against the live accessibility';
+    const expectedRemaining = ' tree safely.';
+
+    const fixture = await openFixture('smart-breakpoint-ui', {
+      iframe: 'canvas',
+      editable: true,
+      brailleParagraphs: true,
+      collapseWhitespace: true,
+      empty: true,
+    });
+    await editor(fixture).evaluate((body, prefill) => {
+      const lines = prefill.split('\n');
+      const nodes = lines.map((line) => {
+        const p = document.createElement('p');
+        p.style.margin = '0';
+        const span = document.createElement('span');
+        span.textContent = line;
+        p.append(span);
+        return p;
+      });
+      body.replaceChildren(...nodes);
+      const lastSpan = nodes.at(-1).firstElementChild;
+      getSelection().collapse(lastSpan.firstChild, lastSpan.textContent.length);
+    }, prefillWithTypos);
+    await fixture.page.evaluate(() => {
+      const caret = document.getElementById('kix-current-user-cursor-caret');
+      caret.parentElement.style.transform = 'translate(320px, 42px)';
+    });
+
+    // Open native side panel so #start can run real user click flow
+    await panel.bringToFront();
+    await panel.evaluate((windowId) => {
+      const trigger = document.createElement('button');
+      trigger.id = 'open-native-panel-bp';
+      trigger.onclick = () => { window.openedNativePanelBp = chrome.sidePanel.open({ windowId }); };
+      document.body.append(trigger);
+    }, fixture.tab.windowId);
+    await panel.locator('#open-native-panel-bp').click();
+    await panel.evaluate(() => window.openedNativePanelBp);
+    await panel.locator('#open-native-panel-bp').evaluate((el) => el.remove());
+    await panel.waitForFunction((url) => chrome.runtime.getContexts({ contextTypes: ['SIDE_PANEL'] })
+      .then((contexts) => contexts.find((item) => item.documentUrl === url) ?? null), chromeExtensionPanelUrl(), { timeout: 4000 });
+    await command('setPreferencesReviewed', { value: true });
+
+    await panel.locator('#draft').fill(fullEssay);
+    await panel.waitForFunction(async (expected) => {
+      const stored = await chrome.storage.local.get('typingPanelDraft');
+      return stored.typingPanelDraft?.text === expected;
+    }, fullEssay);
+    await fixture.page.bringToFront();
+
+    await clickNativePanel('check');
+    const readyState = await phase('ready');
+    assert.equal(readyState.breakpoint?.matchMode, 'aligned', JSON.stringify(readyState.breakpoint));
+    assert(readyState.breakpoint?.inexactChars > 0);
+    assert.equal(readyState.breakpoint?.remainingChars, expectedRemaining.length);
+
+    // Verify #breakpoint-strip is pinned inside .panel-footer and #start shows one-click continuation
+    const uiCheck = await panel.evaluate(() => {
+      const strip = document.getElementById('breakpoint-strip');
+      return {
+        inFooter: Boolean(strip?.closest('.panel-footer')),
+        visible: !strip?.hidden,
+        badge: document.getElementById('breakpoint-badge')?.textContent,
+        note: document.getElementById('breakpoint-note')?.textContent,
+        startText: document.getElementById('start')?.textContent,
+      };
+    });
+    assert.equal(uiCheck.inFooter, true);
+    assert.equal(uiCheck.visible, true);
+    assert.equal(uiCheck.badge, '全文对照');
+    assert.match(uiCheck.note ?? '', /微调/);
+    assert.equal(uiCheck.startText, `从断点续写（余 ${expectedRemaining.length} 字）`);
+
+    // One-click #start in native side panel slices and starts automatically
+    await clickNativePanel('start');
+    const done = await phase('complete');
+    assert.equal(done.confirmed, done.total);
+    assert(done.total >= expectedRemaining.length);
+    const finalDoc = await editor(fixture).innerText();
+    assert(finalDoc.endsWith('accessibility tree safely.'), finalDoc);
+    await assertReleased(fixture);
+
+    // Move tab back and test cursorInMiddle + alreadyComplete UI in queue mode
+    await command('return');
+    await worker.evaluate((id) => chrome.windows.update(id, { focused: true }), originalWindowId);
+    await fixture.page.bringToFront();
+
+    // Leave an unwritten sentence after the overlapping text to test the partial-overlap warning.
+    await editor(fixture).evaluate((body) => {
+      const p = body.lastElementChild;
+      const span = p.firstElementChild;
+      const full = span.textContent;
+      const idx = full.indexOf('tree safely.');
+      getSelection().collapse(span.firstChild, idx);
+    });
+    const longerEssay = fullEssay + ' The final sentence is still unwritten.';
+    await panel.locator('#draft').fill(longerEssay);
+    await panel.waitForFunction(async (expected) => {
+      const stored = await chrome.storage.local.get('typingPanelDraft');
+      return stored.typingPanelDraft?.text === expected;
+    }, longerEssay);
+    const fullDraftObj = await panel.evaluate(async () => (await chrome.storage.local.get('typingPanelDraft')).typingPanelDraft);
+    const midCheck = await command('check', {
+      tabId: fixture.tab.id,
+      preferencesReviewed: true,
+      draft: fullDraftObj,
+    });
+    assert.equal(midCheck.breakpoint?.cursorInMiddle, true);
+    assert.equal(midCheck.breakpoint?.remainderAlreadyPresent, undefined);
+    await panel.waitForFunction(() => document.getElementById('breakpoint-note')?.dataset.tone === 'warn');
+    assert.match(await panel.locator('#breakpoint-note').textContent(), /光标疑似在已写文字中间/);
+    assert.equal(await panel.locator('#start').textContent(), '请先移光标重检');
+    const blockedMidResume = await command('startFromBreakpoint', {
+      tabId: fixture.tab.id,
+      preferencesReviewed: true,
+      draftRevision: midCheck.breakpoint.draftRevision,
+      skipChars: midCheck.breakpoint.skipChars,
+    });
+    assert.equal(blockedMidResume.phase, 'ready');
+    assert.match(blockedMidResume.message, /光标疑似在已写文字中间/);
+
+    // Place caret at end with matching complete draft in queue mode -> green complete card + #mark-done-breakpoint
+    const shortDone = 'Short completed item.';
+    await editor(fixture).evaluate((body, text) => {
+      const p = document.createElement('p');
+      p.style.margin = '0';
+      const span = document.createElement('span');
+      span.textContent = text;
+      p.append(span);
+      body.replaceChildren(p);
+      getSelection().collapse(span.firstChild, text.length);
+    }, shortDone);
+    await panel.locator('#mode-queue').click();
+    await panel.locator('#draft').fill(shortDone);
+    await panel.locator('#queue-add').click();
+    await panel.locator('#draft').fill('Second item.');
+    await panel.locator('#queue-pills .queue-pill').first().click();
+    await panel.waitForFunction(async (expected) => {
+      const stored = await chrome.storage.local.get('typingPanelDraft');
+      return stored.typingPanelDraft?.text === expected;
+    }, shortDone);
+    const q1Draft = await panel.evaluate(async () => (await chrome.storage.local.get('typingPanelDraft')).typingPanelDraft);
+    const completeState = await command('check', {
+      tabId: fixture.tab.id,
+      preferencesReviewed: true,
+      draft: q1Draft,
+    });
+    assert.equal(completeState.breakpoint?.alreadyComplete, true);
+    await panel.waitForFunction(() => document.getElementById('breakpoint-strip')?.classList.contains('is-complete'));
+    assert.equal(await panel.locator('#mark-done-breakpoint').isVisible(), true);
+    assert.equal(await panel.locator('#start').textContent(), '仍从头重写');
+
+    await command('clearStorage');
+    await fixture.page.close();
+  }));
+
+  await run('full remainder after the caret blocks trimming and starting and can be marked done in queue mode', async () => {
+    await command('clearStorage');
+    const fixture = await openFixture('breakpoint-full-remainder');
+    const prefix = 'First sentence is complete. ';
+    const fullText = prefix + 'End.';
+    await editor(fixture).evaluate((body, { text, caret }) => {
+      body.value = text;
+      body.setSelectionRange(caret, caret);
+    }, { text: fullText, caret: prefix.length });
+    await panel.locator('#mode-queue').click();
+    await panel.locator('#draft').fill(fullText);
+    await panel.waitForFunction(async (text) => {
+      const stored = await chrome.storage.local.get(['typingPanelDraft', 'typingPanelQueue']);
+      return stored.typingPanelDraft?.text === text && stored.typingPanelQueue?.items?.[0]?.text === text;
+    }, fullText);
+    const draft = await panel.evaluate(async () => (await chrome.storage.local.get('typingPanelDraft')).typingPanelDraft);
+    const input = { tabId: fixture.tab.id, preferencesReviewed: true, draft };
+    await command('setPreferencesReviewed', { value: true });
+    await fixture.page.bringToFront();
+    const checked = await command('check', input);
+    assert.equal(checked.phase, 'ready');
+    assert.equal(checked.breakpoint?.skipChars, prefix.length);
+    assert.equal(checked.breakpoint?.cursorInMiddle, true);
+    assert.equal(checked.breakpoint?.remainderAlreadyPresent, true);
+
+    await panel.waitForFunction(() => {
+      const start = document.getElementById('start');
+      return !start?.disabled && start?.textContent === '仍从头重写';
+    });
+    assert.match(await panel.locator('#breakpoint-note').textContent(), /光标后已完整包含剩余正文，请移到文末重检或先忽略后再从头重写/);
+    assert.equal(await panel.locator('#apply-breakpoint').isHidden(), true);
+    assert.equal(await panel.locator('#mark-done-breakpoint').isVisible(), true);
+    assert.equal(await panel.locator('#dismiss-breakpoint').textContent(), '忽略');
+    assert.equal(await panel.locator('#start').evaluate((button) => button.classList.contains('primary')), false);
+
+    await panel.locator('#start').evaluate((button) => button.click());
+    assert.equal(await panel.evaluate(() => document.activeElement?.id), 'dismiss-breakpoint');
+    assert.equal((await command('state')).phase, 'ready');
+
+    const trim = await command('applyBreakpoint', { tabId: fixture.tab.id });
+    const resume = await command('startFromBreakpoint', {
+      tabId: fixture.tab.id,
+      preferencesReviewed: true,
+      draftRevision: checked.breakpoint.draftRevision,
+      skipChars: checked.breakpoint.skipChars,
+    });
+    for (const rejected of [trim, resume]) {
+      assert.equal(rejected.phase, 'ready');
+      assert.match(rejected.message, /光标后已完整包含剩余正文/);
+    }
+    await stableKeys(fixture);
+    assert.equal(await countKeys(fixture), 0);
+    assert.equal(await editor(fixture).inputValue(), fullText);
+    assert.equal(await panel.locator('#draft').inputValue(), fullText);
+
+    await panel.locator('#dismiss-breakpoint').click();
+    await panel.waitForFunction(() => document.getElementById('start')?.textContent === '开始写入');
+    assert.equal((await command('state')).breakpoint, null);
+
+    await fixture.page.bringToFront();
+    assert.equal((await command('check', input)).breakpoint?.remainderAlreadyPresent, true);
+    await panel.locator('#mark-done-breakpoint').click();
+    await phase('idle');
+    await panel.waitForFunction(async () => {
+      const stored = await chrome.storage.local.get('typingPanelQueue');
+      return stored.typingPanelQueue?.items?.[0]?.status === 'done';
+    });
+    await assertReleased(fixture);
+    await command('clearStorage');
+    await fixture.page.close();
+  });
+
+  await run('action badge reflects reconcile/blocked state and text mismatch keeps accessibilityHelp=false with mismatch diagnostics', async () => withHeuristic(async () => {
+    const fixture = await openFixture('mismatch-badge', { suppress: 'X' });
+    await startFixture(fixture, { text: 'AXZ', fixture: false, linear: true, revision: 'mismatch-badge' });
+    const reconcileState = await phase('reconcile');
+    assert.equal(reconcileState.accessibilityHelp, false);
+    assert.equal(await panel.locator('#accessibility-help').isHidden(), true);
+    assert(reconcileState.diagnostics.some((entry) => entry.event === '核对失配详情' && /editorNodeMatch=true/.test(entry.detail ?? '')));
+    assert.match(reconcileState.message, /检查光标位置/);
+    assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), '!');
+
+    await command('stop');
+    await phase('stopped');
+    assert.equal(await worker.evaluate(() => chrome.action.getBadgeText({})), '');
+    await assertReleased(fixture);
+    await finishFixture(fixture);
+  }));
+
+  await run('one-click startFromBreakpoint rollback preserves original draft, queue item, and checkpoint when caret moves before start', async () => withHeuristic(async () => {
+    await command('clearStorage');
+    const q1Full = 'First sentence already written. Remaining text to type cleanly.';
+    const writtenPrefix = 'First sentence already written. ';
+    const editorPrefill = 'First sentence already written.\u00a0';
+    const fixture = await openFixture('bp-rollback-tx', {
+      iframe: 'canvas',
+      editable: true,
+      brailleParagraphs: true,
+      collapseWhitespace: true,
+      empty: true,
+    });
+    await editor(fixture).evaluate((body, prefill) => {
+      const p = document.createElement('p');
+      p.style.margin = '0';
+      const span = document.createElement('span');
+      span.textContent = prefill;
+      p.append(span);
+      body.replaceChildren(p);
+      getSelection().collapse(span.firstChild, prefill.length);
+    }, editorPrefill);
+    await fixture.page.evaluate(() => {
+      const caret = document.getElementById('kix-current-user-cursor-caret');
+      caret.parentElement.style.transform = 'translate(248px, 24px)';
+    });
+
+    await panel.locator('#mode-queue').click();
+    await panel.locator('#draft').fill(q1Full);
+    await panel.locator('#queue-add').click();
+    await panel.locator('#draft').fill('Q2 text');
+    await panel.locator('#queue-pills .queue-pill').first().click();
+    await panel.waitForFunction(async (expected) => {
+      const stored = await chrome.storage.local.get(['typingPanelDraft', 'typingPanelQueue']);
+      return stored.typingPanelDraft?.text === expected &&
+        stored.typingPanelQueue?.items?.[0]?.text === expected;
+    }, q1Full);
+
+    // Seed a checkpoint matching Q1 on this document
+    await panel.evaluate(async ({ fileId, finalText, confirmedText }) => {
+      const stored = await chrome.storage.local.get('typingPanelDraft');
+      await chrome.storage.local.set({
+        typingRunCheckpoint: {
+          fileId,
+          documentTab: 't.0',
+          draftRevision: stored.typingPanelDraft.revision,
+          finalText,
+          confirmedText,
+          confirmedSteps: confirmedText.length,
+          totalSteps: finalText.length,
+          updatedAt: new Date().toISOString(),
+        },
+      });
+    }, { fileId: 'bp-rollback-tx', finalText: q1Full, confirmedText: writtenPrefix });
+
+    // Force background ready() storage state reload or check with draft directly
+    const fullDraftObj = await panel.evaluate(async () => (await chrome.storage.local.get('typingPanelDraft')).typingPanelDraft);
+    const readyState = await command('check', {
+      tabId: fixture.tab.id,
+      preferencesReviewed: true,
+      draft: fullDraftObj,
+    });
+    assert.equal(readyState.phase, 'ready');
+    assert.equal(readyState.breakpoint?.skipChars, writtenPrefix.length);
+    const resumeRequest = {
+      tabId: fixture.tab.id,
+      preferencesReviewed: true,
+      draftRevision: readyState.breakpoint.draftRevision,
+      skipChars: readyState.breakpoint.skipChars,
+    };
+    const storageKeys = ['typingPanelDraft', 'typingPanelQueue', 'typingRunCheckpoint'];
+    const beforeStaleRequests = await panel.evaluate((keys) => chrome.storage.local.get(keys), storageKeys);
+    for (const staleFields of [{ draftRevision: 'stale-revision' }, { skipChars: resumeRequest.skipChars - 1 }]) {
+      const rejected = await command('startFromBreakpoint', { ...resumeRequest, ...staleFields });
+      assert.equal(rejected.phase, 'ready');
+      assert.match(rejected.message, /断点已更改/);
+      assert.deepEqual(rejected.breakpoint, readyState.breakpoint);
+    }
+    assert.equal(await countKeys(fixture), 0);
+    assert.deepEqual(await panel.evaluate((keys) => chrome.storage.local.get(keys), storageKeys), beforeStaleRequests);
+
+    // Move caret in Docs BEFORE startFromBreakpoint fires -> runner rejects startup at !opened
+    await editor(fixture).evaluate((body) => {
+      const span = body.firstElementChild.firstElementChild;
+      getSelection().collapse(span.firstChild, 0);
+    });
+    await command('startFromBreakpoint', resumeRequest);
+    const blockedState = await phase('blocked');
+    assert.match(blockedState.message, /正文|光标/);
+    assert.equal((await tabByUrl(fixture.url)).windowId, originalWindowId);
+    assert.equal(await countKeys(fixture), 0);
+
+    // Verify original draft, queue item, and checkpoint were NOT truncated or deleted
+    const preserved = await panel.evaluate((keys) => chrome.storage.local.get(keys), storageKeys);
+    assert.equal(preserved.typingPanelDraft?.text, q1Full);
+    assert.equal(preserved.typingPanelQueue?.items?.[0]?.text, q1Full);
+    assert.equal(preserved.typingRunCheckpoint?.confirmedText, writtenPrefix);
+
+    // Restore caret and focus fixture tab, re-check, and run startFromBreakpoint cleanly to completion
+    await worker.evaluate((id) => chrome.windows.update(id, { focused: true }), originalWindowId);
+    await fixture.page.bringToFront();
+    await editor(fixture).evaluate((body, prefillLen) => {
+      const span = body.firstElementChild.firstElementChild;
+      getSelection().collapse(span.firstChild, prefillLen);
+    }, writtenPrefix.length);
+    const rechecked = await command('check', {
+      tabId: fixture.tab.id,
+      preferencesReviewed: true,
+      draft: preserved.typingPanelDraft,
+    });
+    assert.equal(rechecked.phase, 'ready');
+    assert.equal(rechecked.breakpoint?.skipChars, writtenPrefix.length);
+    await command('startFromBreakpoint', {
+      ...resumeRequest,
+      draftRevision: rechecked.breakpoint.draftRevision,
+      skipChars: rechecked.breakpoint.skipChars,
+    });
+    const done = await phase('complete');
+    assert.equal(done.confirmed, done.total);
+    assert(done.total >= q1Full.length - writtenPrefix.length);
+    const finalBody = (await editor(fixture).innerText()).replace(/\u00a0/g, ' ');
+    assert.equal(finalBody, q1Full);
+
+    // After successful open + completion, draft and queue item were committed to remaining text and old checkpoint cleared
+    const committed = await panel.evaluate((keys) => chrome.storage.local.get(keys), storageKeys);
+    assert.equal(committed.typingPanelDraft?.text, 'Remaining text to type cleanly.');
+    assert.equal(committed.typingPanelQueue?.items?.[0]?.text, 'Remaining text to type cleanly.');
+    assert.equal(committed.typingRunCheckpoint, undefined);
+
+    await assertReleased(fixture);
+    await command('clearStorage');
+    await finishFixture(fixture);
+  }));
+
+  await run('startFromBreakpoint rolls back if the active queue item changes during startup', async () => withHeuristic(async () => {
+    const { fixture, draft, queue, prefix, breakpoint } = await openQueuedBreakpoint('bp-queue-switch');
+    const checkpoint = {
+      fileId: 'bp-queue-switch', documentTab: 't.0', draftRevision: draft.revision,
+      finalText: draft.text, confirmedText: prefix, confirmedSteps: prefix.length, totalSteps: draft.text.length,
+      updatedAt: new Date().toISOString(),
+    };
+    await panel.evaluate((checkpoint) => chrome.storage.local.set({ typingRunCheckpoint: checkpoint }), checkpoint);
+
+    const secondId = queue.items[1].id;
+    await worker.evaluate(({ tabId, secondId }) => {
+      const sendCommand = chrome.debugger.sendCommand.bind(chrome.debugger);
+      chrome.debugger.sendCommand = async (target, method, params) => {
+        if (target.tabId === tabId && method === 'Runtime.callFunctionOn') {
+          chrome.debugger.sendCommand = sendCommand;
+          // Switch the queue after launch, during the runner's startup read.
+          const { typingPanelQueue } = await chrome.storage.local.get('typingPanelQueue');
+          await chrome.storage.local.set({ typingPanelQueue: { ...typingPanelQueue, activeId: secondId } });
+        }
+        return sendCommand(target, method, params);
+      };
+    }, { tabId: fixture.tab.id, secondId });
+
+    const starting = await command('startFromBreakpoint', {
+      tabId: fixture.tab.id,
+      preferencesReviewed: true,
+      draftRevision: breakpoint.draftRevision,
+      skipChars: breakpoint.skipChars,
+    });
+    assert.equal(starting.phase, 'starting');
+    const blocked = await phase('blocked');
+    assert.match(blocked.message, /无法保存裁剪后的草稿/);
+    assert.equal((await tabByUrl(fixture.url)).windowId, fixture.tab.windowId);
+    assert.equal(await countKeys(fixture), 0);
+    assert.equal(await editor(fixture).inputValue(), prefix);
+    await assertReleased(fixture);
+    assert.deepEqual(await panel.evaluate(() => chrome.storage.local.get([
+      'typingPanelDraft', 'typingPanelQueue', 'typingRunCheckpoint',
+    ])), {
+      typingPanelDraft: draft,
+      typingPanelQueue: { ...queue, activeId: secondId },
+      typingRunCheckpoint: checkpoint,
+    });
+    await command('clearStorage');
+    await fixture.page.close();
+  }));
+
+  await run('standalone breakpoint trim locks the panel and processes an edit queued during its save', async () => {
+    const { fixture, remainder } = await openQueuedBreakpoint('bp-save-lock');
+    const edited = { text: 'Edit received while saving.', fixture: false, revision: 'bp-save-lock-edit' };
+    await worker.evaluate(({ remainder, revision }) => {
+      const set = chrome.storage.local.set.bind(chrome.storage.local);
+      const saving = Promise.withResolvers();
+      const release = Promise.withResolvers();
+      const edit = Promise.withResolvers();
+      const observeEdit = (request) => {
+        if (request.action === 'edit' && request.draft?.revision === revision) edit.resolve();
+      };
+      chrome.runtime.onMessage.addListener(observeEdit);
+      chrome.storage.local.set = (values) => {
+        if (values.typingPanelDraft?.text !== remainder) return set(values);
+        saving.resolve();
+        return release.promise.then(() => set(values));
+      };
+      globalThis.trimTest = {
+        saving: saving.promise,
+        edit: edit.promise,
+        release() {
+          chrome.storage.local.set = set;
+          chrome.runtime.onMessage.removeListener(observeEdit);
+          release.resolve();
+        },
+      };
+    }, { remainder, revision: edited.revision });
+    const waitForTrimEvent = (event) => worker.evaluate((event) => Promise.race([
+      globalThis.trimTest[event],
+      new Promise((_, reject) => setTimeout(() => reject(new Error(`Timed out waiting for trim test event ${event}`)), 4000)),
+    ]), event);
+
+    try {
+      await panel.locator('#apply-breakpoint').click();
+      await waitForTrimEvent('saving');
+      assert.equal(await panel.locator('#draft').evaluate((input) => input.readOnly), true);
+      for (const selector of ['#apply-breakpoint', '#dismiss-breakpoint', '#mark-done-breakpoint', '#queue-add', '#start']) {
+        assert(await panel.locator(selector).isDisabled(), selector);
+      }
+      assert.equal(await panel.locator('#queue-pills .queue-pill:disabled').count(), 2);
+      await panel.evaluate((draft) => {
+        window.editAfterTrim = chrome.runtime.sendMessage({ type: 'panel', action: 'edit', draft });
+      }, edited);
+      await waitForTrimEvent('edit');
+    } finally {
+      await worker.evaluate(() => {
+        globalThis.trimTest.release();
+        delete globalThis.trimTest;
+      });
+    }
+
+    assert.equal((await panel.evaluate(() => window.editAfterTrim)).phase, 'idle');
+    await panel.waitForFunction(async ({ text, revision }) => {
+      const { typingPanelDraft } = await chrome.storage.local.get('typingPanelDraft');
+      const editor = document.getElementById('draft');
+      return typingPanelDraft?.revision === revision && editor.value === text && !editor.readOnly;
+    }, edited);
+    assert.equal(await panel.locator('#queue-pills .queue-pill:enabled').count(), 2);
+    await command('clearStorage');
+    await fixture.page.close();
+  });
 
   assert.deepEqual(failures, []);
 } finally {
@@ -1160,6 +1679,33 @@ async function openFixture(name, config = {}) {
   return fixture;
 }
 
+async function openQueuedBreakpoint(name) {
+  await command('clearStorage');
+  const fixture = await openFixture(name);
+  const prefix = 'First sentence is complete. ';
+  const remainder = 'Finish writing the first answer.';
+  const draft = { text: prefix + remainder, revision: name, fixture: false, linear: true };
+  const queue = {
+    mode: 'queue',
+    activeId: 'q1',
+    items: [
+      { id: 'q1', label: 'Q1', prompt: prefix.trim(), text: draft.text, status: 'pending' },
+      { id: 'q2', label: 'Q2', prompt: '', text: 'Keep the second answer as written.', status: 'pending' },
+    ],
+  };
+  await editor(fixture).evaluate((body, prefix) => {
+    body.value = prefix;
+    body.setSelectionRange(prefix.length, prefix.length);
+  }, prefix);
+  await panel.evaluate(({ draft, queue }) => chrome.storage.local.set({
+    typingPanelDraft: draft, typingPanelQueue: queue,
+  }), { draft, queue });
+  const checked = await command('check', { tabId: fixture.tab.id, draft });
+  assert.equal(checked.phase, 'ready', JSON.stringify(checked));
+  assert.equal(checked.breakpoint?.skipChars, prefix.length);
+  return { fixture, draft, queue, prefix, remainder, breakpoint: checked.breakpoint };
+}
+
 async function withHeuristic(execute) {
   await command('setRhythmSettings', { settings: { engine: 'heuristic', targetWpm: 72 } });
   try {
@@ -1208,7 +1754,9 @@ function fixtureHtml(config) {
   const bodyText = config.customBodyHtml
     ? config.customBodyHtml
     : config.brailleParagraphs
-    ? `<p style="margin:0"><span>${config.initialText ?? initialText}</span></p><p style="margin:0"><span><br></span></p>`
+    ? (config.caretAtInitialEnd
+      ? `<p style="margin:0"><span>${config.initialText ?? initialText}</span></p>`
+      : `<p style="margin:0"><span>${config.initialText ?? initialText}</span></p><p style="margin:0"><span><br></span></p>`)
     : config.empty ? '' : initialText;
   const owner = canvas ? ' aria-owns="docs-texteventtarget-descendant"' : '';
   const mirror = canvas ? '<div role="group" id="docs-texteventtarget-descendant"></div>' : '';
@@ -1226,6 +1774,10 @@ function fixtureHtml(config) {
       else if (options.caretSelector) {
         const targetNode = document.querySelector(options.caretSelector);
         getSelection().collapse(targetNode.firstChild || targetNode, 0);
+      }
+      else if (options.caretAtInitialEnd) {
+        const span = body.firstElementChild?.firstElementChild || body.firstElementChild || body;
+        getSelection().collapse(span.firstChild || span, (span.textContent || '').length);
       }
       else if (options.brailleParagraphs) getSelection().collapse(body.lastElementChild.firstElementChild, 0);
       else getSelection().collapse(body.firstChild || body, ${config.empty ? 0 : left.length});
@@ -1281,6 +1833,19 @@ function fixtureHtml(config) {
         }
       });
       if (options.iframe === 'canvas' && !options.stickyCaret) body.addEventListener('input', () => {
+        if (options.normalizeBoundaryNbsp) {
+          const span = body.firstElementChild?.firstElementChild;
+          if (span) {
+            const raw = span.textContent || '';
+            const next = raw
+              .replace(/^(questions\\.)\\u00a0([A-Za-z])/, '$1 $2')
+              .replace(/^(questions\\.) \\u00a0([A-Za-z])/, '$1\\u00a0 $2');
+            if (next !== raw) {
+              span.textContent = next;
+              getSelection().collapse(span.firstChild || span, next.length);
+            }
+          }
+        }
         if (options.brailleWrap && window.keys.length === 1) {
           const mark = options.brailleWrap === true ? ' ' : options.brailleWrap;
           body.firstElementChild.innerHTML = '<span data-ri="0" style="white-space:pre">${left}</span>' +

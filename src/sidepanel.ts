@@ -16,8 +16,10 @@ import {
   PANEL_DRAFT,
   PANEL_QUEUE,
   PANEL_STATE,
+  REMAINDER_ALREADY_PRESENT_MESSAGE,
 } from './shared.ts';
 import type {
+  BreakpointSuggestion,
   Draft,
   PanelAction,
   PanelQueueState,
@@ -97,6 +99,8 @@ const clearStorageBtn = element<HTMLButtonElement>('clear-storage-btn');
 const breakpointStrip = element<HTMLDivElement>('breakpoint-strip');
 const breakpointTitle = element<HTMLSpanElement>('breakpoint-title');
 const breakpointBadge = element<HTMLSpanElement>('breakpoint-badge');
+const breakpointProgressFill = element<HTMLDivElement>('breakpoint-progress-fill');
+const breakpointNote = element<HTMLParagraphElement>('breakpoint-note');
 const breakpointBefore = element<HTMLSpanElement>('breakpoint-before');
 const breakpointAfter = element<HTMLSpanElement>('breakpoint-after');
 const dismissBreakpointBtn = element<HTMLButtonElement>('dismiss-breakpoint');
@@ -144,6 +148,10 @@ const REVISION_OVERHEAD: Record<RevisionLevel, number> = {
 
 let view: PanelState | undefined;
 let activeDocId: number | null = null;
+let activeDocWindowId: number | null = null;
+let autoOpenPanelUntil = 0;
+let autoOpenFromWindowId: number | null = null;
+let lastAutoOpenedWindowId: number | null = null;
 let selectionQuery = 0;
 let draft = EMPTY_DRAFT;
 let analysis = inspectText(draft.text);
@@ -151,6 +159,7 @@ let draftIssue = '';
 let draftCount = 0;
 let editPending = 0;
 let queuePending = 0;
+let applyPending = 0;
 let shownDiagnostics = '';
 let queueState: PanelQueueState = createDefaultQueueState('single');
 let activeTab: 'write' | 'settings' = 'write';
@@ -402,32 +411,77 @@ function renderQueueUI() {
     : (hiddenSinglePrompt ? '' : (view?.promptSnippet ?? ''));
   promptStrip.hidden = !displayedPrompt;
   promptText.textContent = displayedPrompt;
+  promptClear.disabled = locked;
   updateClearButtonsVisibility(locked);
 }
 
-function renderBreakpointUI(state: PanelState, locked: boolean) {
+function getActiveBreakpoint(state: PanelState): BreakpointSuggestion | null {
   const bp = state.breakpoint;
   const tabMatches = activeDocId === null || bp?.tabId === activeDocId;
-  const show = Boolean(bp && !locked && bp.draftRevision === draft.revision && tabMatches);
+  if (!bp || bp.draftRevision !== draft.revision || !tabMatches) return null;
+  return bp;
+}
+
+function renderBreakpointUI(state: PanelState, locked: boolean) {
+  const bp = getActiveBreakpoint(state);
+  const show = Boolean(bp && (!locked || applyPending > 0));
   breakpointStrip.hidden = !show;
+  applyBreakpointBtn.disabled = locked;
+  markDoneBreakpointBtn.disabled = locked;
+  dismissBreakpointBtn.disabled = locked;
   if (!show || !bp) return;
 
+  const pct = bp.totalFinalChars > 0 ? Math.min(100, Math.round((bp.skipChars / bp.totalFinalChars) * 100)) : 0;
+  breakpointStrip.classList.toggle('is-complete', bp.alreadyComplete);
+  breakpointProgressFill.style.width = `${bp.alreadyComplete ? 100 : pct}%`;
+
   if (bp.alreadyComplete) {
-    breakpointTitle.textContent = `检测到当前草稿已全部写入（共 ${bp.totalFinalChars} 字）`;
+    breakpointTitle.textContent = `已扫描文档：本段全部 ${bp.totalFinalChars} 字已写入完成`;
   } else {
-    const pct = bp.totalFinalChars > 0 ? Math.round((bp.skipChars / bp.totalFinalChars) * 100) : 0;
-    breakpointTitle.textContent = `检测到断点：光标前已落地前 ${bp.skipChars} / ${bp.totalFinalChars} 字（${pct}%）`;
+    breakpointTitle.textContent = `已写 ${bp.skipChars} / ${bp.totalFinalChars} 字 · ${pct}%`;
   }
-  breakpointBadge.hidden = !bp.matchedCheckpoint;
+
+  breakpointBadge.hidden = false;
+  if (bp.matchedCheckpoint) {
+    breakpointBadge.textContent = '与上次一致';
+    breakpointBadge.dataset.tone = 'ok';
+  } else if (bp.matchMode === 'aligned') {
+    breakpointBadge.textContent = '全文对照';
+    breakpointBadge.dataset.tone = 'accent';
+  } else if (bp.matchMode === 'tail') {
+    breakpointBadge.textContent = '尾部对照';
+    breakpointBadge.dataset.tone = 'accent';
+  } else {
+    breakpointBadge.textContent = '精确匹配';
+    breakpointBadge.dataset.tone = 'accent';
+  }
+
+  if (bp.remainderAlreadyPresent || bp.cursorInMiddle) {
+    breakpointNote.hidden = false;
+    breakpointNote.dataset.tone = 'warn';
+    breakpointNote.textContent = bp.remainderAlreadyPresent
+      ? REMAINDER_ALREADY_PRESENT_MESSAGE
+      : '光标疑似在已写文字中间，请将光标移至已写正文末尾后点「重检」';
+  } else if (bp.inexactChars && bp.inexactChars > 0) {
+    breakpointNote.hidden = false;
+    breakpointNote.dataset.tone = 'muted';
+    breakpointNote.textContent = `前文约有 ${bp.inexactChars} 处微调，已对齐到当前末尾`;
+  } else {
+    breakpointNote.hidden = true;
+    breakpointNote.textContent = '';
+  }
+
   breakpointBefore.textContent = bp.beforeTail ? bp.beforeTail.replace(/\r?\n/g, ' ↵ ') : '草稿开头';
   breakpointAfter.textContent = bp.alreadyComplete
     ? '（已达草稿末尾）'
     : (bp.afterHead.replace(/\r?\n/g, ' ↵ ') || '草稿末尾');
-  applyBreakpointBtn.hidden = bp.alreadyComplete;
-  applyBreakpointBtn.disabled = locked;
-  applyBreakpointBtn.textContent = `跳过已打前 ${bp.skipChars} 字，从断点继续`;
-  markDoneBreakpointBtn.hidden = !bp.alreadyComplete || queueState.mode !== 'queue';
-  markDoneBreakpointBtn.disabled = locked;
+  const canMarkDone = bp.alreadyComplete || bp.remainderAlreadyPresent;
+  applyBreakpointBtn.hidden = Boolean(canMarkDone);
+  applyBreakpointBtn.textContent = '仅裁剪草稿';
+  const showMarkDone = Boolean(canMarkDone) && queueState.mode === 'queue';
+  markDoneBreakpointBtn.hidden = !showMarkDone;
+  markDoneBreakpointBtn.classList.toggle('is-highlight', showMarkDone);
+  dismissBreakpointBtn.textContent = canMarkDone ? '忽略' : '从头重写';
 }
 
 function renderAnchorUI(state: PanelState) {
@@ -507,13 +561,30 @@ function renderContextualActions(state: PanelState, inTask: boolean, valid: bool
   const isPausedLike = ['paused', 'reconcile', 'pausing', 'stopping'].includes(phase);
   const isFinished = phase === 'complete' || phase === 'stopped';
 
+  const activeBp = getActiveBreakpoint(state);
+  const middlePause = Boolean(isReady && activeBp && activeBp.cursorInMiddle && !activeBp.remainderAlreadyPresent && !activeBp.alreadyComplete);
   check.disabled = textarea.readOnly || !valid;
   check.textContent = isChecking ? '正在检查…' : isReady || isFinished ? '重检' : '检查光标位置';
   check.hidden = !(isIdleLike || isChecking || isReady || isFinished);
-  check.classList.toggle('primary', isIdleLike || isChecking || (isFinished && !hasNext && !state.canReturn));
+  check.classList.toggle('primary', isIdleLike || isChecking || middlePause || (isFinished && !hasNext && !state.canReturn));
 
-  start.disabled = !isReady || !valid || state.checkedTabId !== activeDocId || state.checkedRevision !== draft.revision;
+  start.disabled = textarea.readOnly || !isReady || !valid || state.checkedTabId !== activeDocId || state.checkedRevision !== draft.revision;
   start.hidden = !isReady;
+  if (isReady && activeBp) {
+    if (activeBp.alreadyComplete || activeBp.remainderAlreadyPresent) {
+      start.textContent = '仍从头重写';
+      start.classList.remove('primary');
+    } else if (activeBp.cursorInMiddle) {
+      start.textContent = '请先移光标重检';
+      start.classList.remove('primary');
+    } else {
+      start.textContent = `从断点续写（余 ${activeBp.remainingChars} 字）`;
+      start.classList.add('primary');
+    }
+  } else {
+    start.textContent = '开始写入';
+    start.classList.add('primary');
+  }
 
   pause.disabled = !isActive;
   pause.hidden = !isActive;
@@ -526,11 +597,13 @@ function renderContextualActions(state: PanelState, inTask: boolean, valid: bool
   stop.hidden = !(isActive || isPausedLike);
 
   nextQuestion.hidden = !(isFinished && Boolean(hasNext));
+  nextQuestion.disabled = textarea.readOnly;
   if (hasNext) {
     nextQuestion.textContent = `继续下一题 · ${hasNext.label}`;
   }
 
   moveBack.hidden = !state.canReturn || inTask || isChecking;
+  moveBack.disabled = applyPending > 0;
   moveBack.classList.toggle('primary', isFinished && !hasNext && state.canReturn);
 }
 
@@ -606,7 +679,7 @@ function render(state: PanelState) {
   }
 
   const valid = analysis.count > 0 && !analysis.issue && !draftIssue && review.checked && activeDocId !== null;
-  textarea.readOnly = inTask || state.phase === 'checking';
+  textarea.readOnly = inTask || state.phase === 'checking' || applyPending > 0;
   fixture.disabled = textarea.readOnly;
   readContextBtn.disabled = textarea.readOnly || activeDocId === null;
   blur.disabled = false;
@@ -622,6 +695,17 @@ function render(state: PanelState) {
 
   help.hidden = !state.accessibilityHelp;
   windowNote.hidden = !inTask;
+
+  if (
+    state.activeWindowId !== null &&
+    state.activeWindowId !== autoOpenFromWindowId &&
+    state.activeWindowId !== lastAutoOpenedWindowId &&
+    Date.now() <= autoOpenPanelUntil
+  ) {
+    lastAutoOpenedWindowId = state.activeWindowId;
+    autoOpenPanelUntil = 0;
+    void chrome.sidePanel?.open?.({ windowId: state.activeWindowId }).catch(() => undefined);
+  }
 }
 
 async function updateSelection() {
@@ -629,6 +713,7 @@ async function updateSelection() {
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (sequence !== selectionQuery) return;
   activeDocId = tab?.id !== undefined && docsLocation(tab.url) ? tab.id : null;
+  activeDocWindowId = tab?.windowId ?? null;
   if (view) render(view);
 }
 
@@ -696,6 +781,7 @@ queueSplit.onclick = runSplitIntoQueue;
 splitToQueue.onclick = runSplitIntoQueue;
 
 promptClear.onclick = () => {
+  if (textarea.readOnly) return;
   if (queueState.mode === 'queue') {
     const current = activeQueueItem(queueState);
     current.prompt = '';
@@ -711,9 +797,50 @@ prefDetailsBtn.onclick = () => {
   renderPreferencesUI(review.checked, textarea.readOnly);
 };
 
+async function syncDraftAndQueueFromStorage() {
+  const previousDraft = draft;
+  const previousQueue = queueState;
+  const stored = await chrome.storage.local.get([PANEL_DRAFT, PANEL_QUEUE]).catch(() => ({} as Record<string, unknown>));
+  if (queueState === previousQueue && stored[PANEL_QUEUE]) {
+    queueState = normalizeQueueState(stored[PANEL_QUEUE]);
+    renderQueueUI();
+  }
+  const syncedDraft = (stored[PANEL_DRAFT] as Draft | undefined) ?? draft;
+  if (draft === previousDraft && (syncedDraft.revision !== draft.revision || syncedDraft.text !== draft.text)) {
+    showDraft(syncedDraft);
+  }
+}
+
 readContextBtn.onclick = () => void send({ type: 'panel', action: 'readContext', tabId: activeDocId });
 check.onclick = () => void send({ type: 'panel', action: 'check', tabId: activeDocId, draft, preferencesReviewed: review.checked });
-start.onclick = () => void send({ type: 'panel', action: 'start', tabId: activeDocId, draft, preferencesReviewed: review.checked });
+start.onclick = async () => {
+  const bp = view?.phase === 'ready' ? getActiveBreakpoint(view) : null;
+  if (bp?.remainderAlreadyPresent) {
+    dismissBreakpointBtn.focus();
+    return;
+  }
+  if (bp?.cursorInMiddle) {
+    check.focus();
+    return;
+  }
+  autoOpenPanelUntil = Date.now() + 4000;
+  autoOpenFromWindowId = activeDocWindowId;
+  lastAutoOpenedWindowId = null;
+  if (bp && !bp.alreadyComplete && activeDocId !== null) {
+    const nextState = await send({
+      type: 'panel',
+      action: 'startFromBreakpoint',
+      tabId: activeDocId,
+      preferencesReviewed: review.checked,
+      draftRevision: bp.draftRevision,
+      skipChars: bp.skipChars,
+    });
+    await syncDraftAndQueueFromStorage();
+    if (nextState) render(nextState);
+    return;
+  }
+  void send({ type: 'panel', action: 'start', tabId: activeDocId, draft, preferencesReviewed: review.checked });
+};
 pause.onclick = () => void send({ type: 'panel', action: 'pause' });
 resume.onclick = () => void send({ type: 'panel', action: 'resume' });
 stop.onclick = () => void send({ type: 'panel', action: 'stop' });
@@ -723,17 +850,18 @@ dismissBreakpointBtn.onclick = () => void send({ type: 'panel', action: 'dismiss
 
 applyBreakpointBtn.onclick = async () => {
   if (textarea.readOnly) return;
-  const nextState = await send({ type: 'panel', action: 'applyBreakpoint', tabId: activeDocId });
-  const stored = await chrome.storage.local.get([PANEL_DRAFT, PANEL_QUEUE]).catch(() => ({} as Record<string, unknown>));
-  if (stored[PANEL_QUEUE]) {
-    queueState = normalizeQueueState(stored[PANEL_QUEUE]);
-    renderQueueUI();
+  applyPending++;
+  if (view) render(view);
+  let connectionMessage: string | null = null;
+  try {
+    const nextState = await send({ type: 'panel', action: 'applyBreakpoint', tabId: activeDocId });
+    if (!nextState) connectionMessage = message.textContent;
+    await syncDraftAndQueueFromStorage();
+  } finally {
+    applyPending--;
+    if (view) render(view);
+    if (connectionMessage) message.textContent = connectionMessage;
   }
-  const syncedDraft = (stored[PANEL_DRAFT] as Draft | undefined) ?? draft;
-  if (syncedDraft.revision !== draft.revision || syncedDraft.text !== draft.text) {
-    showDraft(syncedDraft);
-  }
-  if (nextState) render(nextState);
 };
 
 markDoneBreakpointBtn.onclick = () => {
@@ -836,6 +964,7 @@ rhythmWpm.oninput = () => {
 rhythmWpm.onchange = saveRhythmSettings;
 
 textarea.oninput = () => {
+  if (textarea.readOnly) return;
   const value = textarea.value;
   if (queueState.mode === 'queue') {
     const current = activeQueueItem(queueState);

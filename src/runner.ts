@@ -1,4 +1,4 @@
-import { ChromeDebuggerClient, DebuggerSession } from './debugger.ts';
+import { CANVAS_CARET_ERROR_MESSAGE, ChromeDebuggerClient, DebuggerSession } from './debugger.ts';
 import type { CdpClient } from './debugger.ts';
 import { enforceTimingConstraints, HeuristicRhythmProvider, PlanRhythmProvider } from './rhythm.ts';
 import type { RhythmProvider, StepTiming } from './rhythm.ts';
@@ -7,8 +7,10 @@ import type { Binding, Diagnostic, PanelState, WindowReturn } from './shared.ts'
 import { PageGuard, readTarget, retryEvidence, samePage, wait } from './target.ts';
 import {
   batchLowWatermark,
+  brailleBoundarySpaces,
   describeDifference,
   extractBatchActualSlice,
+  isEquivalentBrailleChar,
   keyParameters,
   matchWindow,
   planBatchRecovery,
@@ -19,10 +21,17 @@ import {
 } from './trajectory.ts';
 import type { Anchor, BodySnapshot, KeySpec, ReadWindow, Step, StepBatch, TaskPlan } from './trajectory.ts';
 
+export interface BreakpointSource {
+  draftRevision: string;
+  draftText: string;
+  queueItemId: string | null;
+}
+
 export interface CheckedTarget {
   binding: Binding;
   anchor: Anchor;
   plan: TaskPlan;
+  source: BreakpointSource;
 }
 
 export interface TargetSnapshot {
@@ -68,6 +77,7 @@ export interface RunOptions {
   navigationPending: () => boolean;
   publish: (change: Partial<PanelState>) => void;
   rememberWindow: (record?: WindowReturn) => void;
+  onOpened?: () => void | Promise<void>;
   onProgress?: (progress: { confirmed: number; confirmedText: string; total: number; done: boolean }) => void;
   finished: () => void;
   host?: RunnerHost;
@@ -108,6 +118,16 @@ function sameSnapshot(first: BodySnapshot, current: BodySnapshot) {
   return current.editorNode === first.editorNode && current.text === first.text && current.caret === first.caret &&
     sameCanvasPosition(first.canvasPosition, current.canvasPosition, 2) &&
     current.brailleParagraphs === first.brailleParagraphs;
+}
+
+function codePointAtMismatch(text: string, index: number): string {
+  if (index >= text.length) return 'EOF';
+  const unit = text.charCodeAt(index);
+  if (index > 0 && unit >= 0xDC00 && unit <= 0xDFFF) {
+    const previous = text.charCodeAt(index - 1);
+    if (previous >= 0xD800 && previous <= 0xDBFF) index--;
+  }
+  return `U+${text.codePointAt(index)!.toString(16).toUpperCase().padStart(4, '0')}`;
 }
 
 export class ExtensionRunnerHost implements RunnerHost {
@@ -207,15 +227,26 @@ export class ExtensionRunnerHost implements RunnerHost {
 
     setMoving(true);
     try {
+      const fromFullscreen = window.state === 'fullscreen';
+      const width = fromFullscreen
+        ? Math.max(960, Math.min(1440, Math.round((window.width ?? 1280) * 0.88)))
+        : window.width;
+      const height = fromFullscreen
+        ? Math.max(700, Math.min(1000, Math.round((window.height ?? 840) * 0.86)))
+        : window.height;
       // Carry over the viewport size so a lower-page caret stays in view after moving the tab.
       const created = await chrome.windows.create({
         tabId: initialBinding.tabId,
         type: 'normal',
+        ...(fromFullscreen ? { state: 'normal' as const } : {}),
         focused: true,
-        width: window.width,
-        height: window.height,
+        width,
+        height,
       });
       if (created?.id === undefined) throw new TypingError('未能创建独立文档窗口。', 'transport');
+      if (fromFullscreen && created.state === 'fullscreen') {
+        await chrome.windows.update(created.id, { state: 'normal', focused: true }).catch(() => undefined);
+      }
       const moveRecord: WindowReturn = {
         tabId: initialBinding.tabId,
         windowId: created.id,
@@ -427,7 +458,7 @@ export class TypingRun {
         await this.reader.detach().catch(() => undefined);
         if (this.moveRecord) await this.rollback(this.moveRecord);
         if (this.stopRequested) await this.end('stopped', this.stopMessage());
-        else await this.end('blocked', error.message, error.kind === 'evidence');
+        else await this.end('blocked', error.message, error.accessibilityHelp);
       } else {
         if (error.kind === 'binding') this.invalid = true;
         await this.reader.detach().catch(() => undefined);
@@ -504,7 +535,12 @@ export class TypingRun {
         }
       }, this.controller.signal);
     }
-    this.opened = true;
+    this.checkpoint();
+    if (!this.opened) {
+      await this.options.onOpened?.();
+      this.opened = true;
+      this.checkpoint();
+    }
     this.options.publish({ phase: 'running', message: runningMessage });
 
     let lastKeyDownTime: number | undefined;
@@ -718,10 +754,10 @@ export class TypingRun {
     const range = matchWindow(current, this.anchor, inserted, this.readWindow);
     if (!range) {
       throw new TypingError(describeDifference(current, this.anchor, inserted) ??
-        '正文读回不足，或光标及相邻正文与预期不同。需要可唯一核对的相邻正文。', 'evidence');
+        '正文读回不足，或光标及相邻正文与预期不同。需要可唯一核对的相邻正文。', 'evidence', { accessibilityHelp: false });
     }
     if (!sameCanvasPosition(this.canvasPosition, current.canvasPosition, 2)) {
-      throw new TypingError('光标的页面位置与确认时不同。请回到原插入位置。', 'evidence');
+      throw new TypingError('光标的页面位置与确认时不同。请回到原插入位置。', 'evidence', { accessibilityHelp: false });
     }
     this.rememberRead(range, inserted);
     return current;
@@ -747,7 +783,7 @@ export class TypingRun {
 
     for (let i = 0; i < backspaces; i++) {
       if (!inserted || inserted.endsWith('\n')) {
-        throw new TypingError('局部自愈回删边界越界，转入人工核对。', 'evidence');
+        throw new TypingError('局部自愈回删边界越界，转入人工核对。', 'evidence', { accessibilityHelp: false });
       }
       const before = inserted;
       inserted = inserted.slice(0, -1);
@@ -788,7 +824,7 @@ export class TypingRun {
     }
 
     if (inserted !== expectedAfter || steps.length === 0) {
-      throw new TypingError('局部自愈终稿校验失败，转入人工核对。', 'evidence');
+      throw new TypingError('局部自愈终稿校验失败，转入人工核对。', 'evidence', { accessibilityHelp: false });
     }
     return steps;
   }
@@ -830,10 +866,12 @@ export class TypingRun {
     const unconfirmed = await this.pollConfirmation(pending, allowResync);
     if (!unconfirmed) return;
     if (!unconfirmed.snapshot || unconfirmed.error?.kind === 'conversion') {
-      pending.mayRetry = false;
-      pending.partialDispatch = false;
-      pending.interrupted = false;
-      pending.retryVetoed = true;
+      if (!unconfirmed.error?.transient) {
+        pending.mayRetry = false;
+        pending.partialDispatch = false;
+        pending.interrupted = false;
+        pending.retryVetoed = true;
+      }
       throw this.confirmationError(pending, unconfirmed);
     }
     if (pending.retryVetoed || (!pending.mayRetry && !pending.partialDispatch && !pending.interrupted)) {
@@ -841,14 +879,21 @@ export class TypingRun {
     }
 
     this.options.publish({ message: '上一批正文待核对。正在确认当前落地状态。' });
-    let stableSnapshot = unconfirmed.snapshot;
+    let stableSnapshot: BodySnapshot | null = unconfirmed.snapshot;
     let stableReads = 0;
+    let lastTransientError: UnconfirmedRead | undefined;
     for (let sample = 0; sample < retryReadCount; sample++) {
       await wait(retryReadInterval, this.controller.signal);
       const read = await this.readPending(pending, false);
       if (!read) {
         this.options.publish({ message: runningMessage });
         return;
+      }
+      if (!read.snapshot && read.error?.transient) {
+        lastTransientError = read;
+        stableSnapshot = null;
+        stableReads = 0;
+        continue;
       }
       if (!read.snapshot || read.error?.kind === 'conversion') {
         pending.mayRetry = false;
@@ -860,15 +905,15 @@ export class TypingRun {
       if (pending.retryVetoed || (!pending.mayRetry && !pending.partialDispatch && !pending.interrupted)) {
         throw this.confirmationError(pending, read);
       }
-      if (sameSnapshot(stableSnapshot, read.snapshot)) {
+      if (stableSnapshot && sameSnapshot(stableSnapshot, read.snapshot)) {
         stableReads++;
       } else {
         stableSnapshot = read.snapshot;
         stableReads = 0;
       }
     }
-    if (stableReads < 1) {
-      throw this.confirmationError(pending, { snapshot: stableSnapshot });
+    if (stableSnapshot === null || stableReads < 1) {
+      throw this.confirmationError(pending, stableSnapshot ? { snapshot: stableSnapshot } : (lastTransientError ?? unconfirmed));
     }
 
     if (pending.partialDispatch || pending.interrupted) {
@@ -909,16 +954,23 @@ export class TypingRun {
       pending.partialDispatch = false;
       pending.interrupted = false;
       pending.retryVetoed = true;
-      throw new TypingError('光标的页面位置与确认时不同。请回到原插入位置。', 'evidence');
+      throw new TypingError('光标的页面位置与确认时不同。请回到原插入位置。', 'evidence', { accessibilityHelp: false });
     }
 
     const expectedSlice = batch.after.slice(prefixLen);
     const beforeSlice = batch.before.slice(prefixLen);
+    const nextStep = this.plan.steps[batch.endIndex];
+    const nextChar = nextStep
+      ? (nextStep.kind === 'character' ? nextStep.character : nextStep.kind === 'enter' ? '\n' : '\b')
+      : undefined;
     const plan = planBatchRecovery({
       actualSlice: extracted.actualSlice,
       expectedSlice,
       beforeSlice,
       braille: stableSnapshot.brailleParagraphs === true,
+      leftContext: this.anchor.left + batch.before.slice(0, prefixLen),
+      liveRightChar: this.anchor.right[0],
+      nextChar,
     });
     if (plan.kind === 'reconcile') {
       pending.mayRetry = false;
@@ -965,13 +1017,13 @@ export class TypingRun {
   }
 
   private async pollConfirmation(pending: PendingBatch, allowResync = false) {
-    const until = performance.now() + 1050;
+    const until = performance.now() + 1500;
     let last: UnconfirmedRead | null;
     let resynced = false;
     let justResynced = false;
     do {
       justResynced = false;
-      last = await this.readPending(pending, allowResync && !resynced);
+      last = await this.readPending(pending, allowResync && !resynced, true);
       if (!last) return null;
       if (allowResync && !resynced && !last.snapshot && last.error?.kind === 'evidence') {
         resynced = true;
@@ -984,7 +1036,11 @@ export class TypingRun {
     return last;
   }
 
-  private async readPending(pending: PendingBatch, allowUnreadable = false): Promise<UnconfirmedRead | null> {
+  private async readPending(
+    pending: PendingBatch,
+    allowUnreadable = false,
+    allowScrollCaretGrace = false,
+  ): Promise<UnconfirmedRead | null> {
     const { batch, lowWatermark } = pending;
     await this.verifyPage();
     let readError: TypingError | undefined;
@@ -1018,7 +1074,11 @@ export class TypingRun {
       }
       return null;
     }
-    if ((!current && !allowUnreadable) || readError?.kind === 'conversion' ||
+    const transientUnreadable = !current && (
+      readError?.transient === true ||
+      (allowScrollCaretGrace && readError?.message === CANVAS_CARET_ERROR_MESSAGE)
+    );
+    if ((!current && !allowUnreadable && !transientUnreadable) || readError?.kind === 'conversion' ||
         (current && extractBatchActualSlice(current, this.anchor, batch.before, lowWatermark, this.readWindow) === undefined)) {
       pending.mayRetry = false;
       pending.partialDispatch = false;
@@ -1028,23 +1088,63 @@ export class TypingRun {
     return { snapshot: current, error: readError };
   }
 
-  private confirmationError({ batch, lowWatermark }: PendingBatch, { snapshot, error }: UnconfirmedRead) {
+  private recordMismatchDiagnostic(pending: PendingBatch, snapshot: BodySnapshot) {
+    const { batch, lowWatermark } = pending;
+    const expected = this.anchor.left + batch.after + this.anchor.right;
+    const insertedFrom = this.anchor.left.length;
+    const insertedTo = insertedFrom + batch.after.length;
+    const braille = snapshot.brailleParagraphs === true;
+    const bounds = braille ? brailleBoundarySpaces(expected, insertedFrom, insertedTo) : undefined;
+    const extracted = extractBatchActualSlice(snapshot, this.anchor, batch.before, lowWatermark, this.readWindow);
+    const uncropped = this.readWindow.start === 0 && (!braille ||
+      this.readWindow.end === this.anchor.left.length + batch.before.length + this.anchor.right.length);
+    const expectedStart = extracted?.docStart ?? (uncropped ? 0 : Math.max(0, Math.min(this.readWindow.start, expected.length)));
+    let diffAt = -1;
+    const limit = Math.min(snapshot.text.length, Math.max(0, expected.length - expectedStart));
+    for (let i = 0; i < limit; i++) {
+      if (!isEquivalentBrailleChar(snapshot.text[i], expected, expectedStart + i, insertedFrom, insertedTo, braille,
+        bounds?.leftWsStart, bounds?.rightWsEnd)) {
+        diffAt = i;
+        break;
+      }
+    }
+    const diffDetail = diffAt >= 0
+      ? `diff@${diffAt}: ${codePointAtMismatch(snapshot.text, diffAt)} vs ${codePointAtMismatch(expected, expectedStart + diffAt)}`
+      : snapshot.text.length !== expected.length - expectedStart
+        ? `len ${snapshot.text.length} vs ${expected.length - expectedStart}`
+        : 'windowMismatch';
+    this.record(
+      '核对失配详情',
+      `editorNodeMatch=${snapshot.editorNode === this.anchor.editorNode} · braille=${braille} · caret/textLen=${snapshot.caret}/${snapshot.text.length} · ${diffDetail}`,
+    );
+  }
+
+  private confirmationError(pending: PendingBatch, { snapshot, error }: UnconfirmedRead) {
     if (error) return error;
+    if (snapshot) {
+      this.recordMismatchDiagnostic(pending, snapshot);
+    }
+    const { batch, lowWatermark } = pending;
     const difference = snapshot && !matchWindow(snapshot, this.anchor, batch.before, this.readWindow) &&
       !matchWindow(snapshot, this.anchor, batch.after, this.readWindow, batch.before, lowWatermark)
       ? describeDifference(snapshot, this.anchor, batch.after) : undefined;
-    return new TypingError(difference ?? '可读范围或正文变化暂时无法核对。', 'evidence');
+    return new TypingError(difference ?? '可读范围或正文变化暂时无法核对。', 'evidence', { accessibilityHelp: false });
   }
 
   private publishPause(error: TypingError) {
     const pending = this.pending;
     const last = pending !== undefined && this.confirmed + pending.batch.steps.length >= this.plan.steps.length;
+    const vetoHint = pending && (pending.retryVetoed || pending.retried)
+      ? '若无法自动核对，可点「停止」后点击「检查光标位置」，支持直接从断点续写。'
+      : '';
     const detail = pending
-      ? `${last ? '整段正文待核对。' : '上一键待核对。'}${pending.retried ? '已补发一次。' : ''}${error.message}核对通过后才会继续。`
+      ? `${last ? '整段正文待核对。' : '上一键待核对。'}${pending.retried ? '已补发一次。' : ''}${error.message}核对通过后才会继续。${vetoHint}`
       : error.message;
     this.options.publish({
-      phase: pending || error.kind === 'conversion' || error.kind === 'evidence' ? 'reconcile' : 'paused', message: detail, canResume: !this.invalid,
-      accessibilityHelp: error.kind === 'evidence',
+      phase: pending || error.kind === 'conversion' || error.kind === 'evidence' ? 'reconcile' : 'paused',
+      message: detail,
+      canResume: !this.invalid,
+      accessibilityHelp: error.accessibilityHelp,
     });
   }
 

@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { DebuggerSession, parseRead, verifyAX } from '../src/debugger.ts';
+import { CANVAS_CARET_ERROR_MESSAGE, DebuggerSession, parseRead, readLiveEditor, verifyAX } from '../src/debugger.ts';
 import { TypingError } from '../src/shared.ts';
 import { compilePlan, keyParameters } from '../src/trajectory.ts';
 
@@ -319,4 +319,202 @@ test('DebuggerSession.resyncFocus re-enables focus emulation, evaluates refocus,
   assert(resyncCommands.some((c) => c.method === 'Accessibility.disable'));
   assert(resyncCommands.some((c) => c.method === 'Accessibility.enable'));
   await session.detach();
+});
+
+test('DebuggerSession marks frame-level read races transient while keeping mode/structure non-transient', async () => {
+  let flip = false;
+  const raceClient = createMockCdpClient('Hello', 5, {
+    nextReadValue() {
+      flip = !flip;
+      return { text: flip ? 'Hello' : 'Hell', caret: flip ? 5 : 4, terminalFiller: false };
+    },
+  });
+  const raceSession = new DebuggerSession(raceClient);
+  await raceSession.enable();
+  await assert.rejects(
+    () => raceSession.read(),
+    (err) => err instanceof TypingError && err.kind === 'evidence' && err.transient === true,
+  );
+  await raceSession.detach();
+
+  assert.throws(
+    () => verifyAX({
+      backendDOMNodeId: 10,
+      ignored: false,
+      role: { value: 'textbox' },
+      value: { value: 'Stale' },
+      properties: [
+        { name: 'focused', value: { value: true } },
+        { name: 'editable', value: { value: 'plaintext' } },
+      ],
+    }, { text: 'Fresh', caret: 5, terminalFiller: false }),
+    (err) => err instanceof TypingError && err.kind === 'evidence' && err.transient === true,
+  );
+
+  assert.throws(
+    () => parseRead({ result: { value: { problem: 'mode' } } }),
+    (err) => err instanceof TypingError && err.kind === 'evidence' && err.transient === false,
+  );
+  assert.throws(
+    () => parseRead({ result: { value: { problem: 'canvasCaret' } } }),
+    (err) => err instanceof TypingError && err.message === CANVAS_CARET_ERROR_MESSAGE && err.transient === false,
+  );
+});
+
+test('readLiveEditor maps caret at soft-wrap marker text and element boundaries without throwing structure error', () => {
+  const originalNode = globalThis.Node;
+  globalThis.Node = { ELEMENT_NODE: 1, TEXT_NODE: 3 };
+  try {
+    function makeEl(tag, attrs = {}, style = {}) {
+      const children = [];
+      const el = {
+        nodeType: 1,
+        tagName: tag.toUpperCase(),
+        parentNode: null,
+        parentElement: null,
+        ownerDocument: null,
+        isConnected: true,
+        style,
+        attributes: attrs,
+        childNodes: children,
+        get children() {
+          return children.filter((n) => n.nodeType === 1);
+        },
+        get firstChild() { return children[0] ?? null; },
+        get lastChild() { return children[children.length - 1] ?? null; },
+        get firstElementChild() { return this.children[0] ?? null; },
+        get lastElementChild() { return this.children[this.children.length - 1] ?? null; },
+        get textContent() {
+          return children.map((c) => (c.nodeType === 3 ? c.nodeValue : c.textContent)).join('');
+        },
+        matches(sel) {
+          if (sel === 'span[contenteditable="false"]:not([aria-hidden="true"],[hidden])') {
+            return el.tagName === 'SPAN' && attrs.contenteditable === 'false' && !('aria-hidden' in attrs) && !('hidden' in attrs);
+          }
+          if (sel === '[contenteditable="false"],[aria-hidden="true"],[hidden]') {
+            return attrs.contenteditable === 'false' || attrs['aria-hidden'] === 'true' || 'hidden' in attrs;
+          }
+          return sel.split(',').some((part) => {
+            const s = part.trim();
+            if (s === 'iframe.docs-texteventtarget-iframe') return el.tagName === 'IFRAME';
+            if (s === '.kix-page, .kix-page-paginated' || s === '.kix-page-paginated') return attrs.class === 'kix-page-paginated';
+            if (s === '.kix-cursor') return attrs.class === 'kix-cursor';
+            if (s === '.kix-appview-clipped-ui-elements-container') return attrs.class === 'kix-appview-clipped-ui-elements-container';
+            if (s === 'p > span[data-ri]') return el.tagName === 'SPAN' && 'data-ri' in attrs && el.parentElement?.tagName === 'P';
+            if (s === 'br[role="presentation"]') return el.tagName === 'BR' && attrs.role === 'presentation';
+            return false;
+          });
+        },
+        closest() { return null; },
+        querySelector() { return null; },
+        querySelectorAll(sel) {
+          if (sel === '.kix-page, .kix-page-paginated') return [pageEl];
+          return [];
+        },
+        contains(target) {
+          let cur = target;
+          while (cur) {
+            if (cur === el) return true;
+            cur = cur.parentNode;
+          }
+          return false;
+        },
+        getBoundingClientRect() {
+          if (attrs.id === 'kix-current-user-cursor-caret') return { left: 40, top: 20, right: 42, bottom: 38, width: 2, height: 18 };
+          if (attrs.class === 'kix-page-paginated') return { left: 0, top: 0, right: 640, bottom: 330, width: 640, height: 330 };
+          return { left: 0, top: 0, right: 0, bottom: 0, width: 0, height: 0 };
+        },
+        append(...nodes) {
+          for (const node of nodes) {
+            node.parentNode = el;
+            node.parentElement = el;
+            children.push(node);
+          }
+        },
+      };
+      return el;
+    }
+
+    function makeText(val) {
+      return { nodeType: 3, nodeValue: val, parentNode: null, parentElement: null };
+    }
+
+    const p = makeEl('p');
+    const run = makeEl('span', { 'data-ri': '0' }, { whiteSpace: 'pre' });
+    const marker = makeEl('span', { contenteditable: 'false' });
+    const textNode = makeText(' ');
+    const br = makeEl('br', { role: 'presentation' });
+    marker.append(textNode, br);
+    run.append(marker);
+    p.append(run);
+
+    const caretEl = makeEl('div', { id: 'kix-current-user-cursor-caret' });
+    const cursorEl = makeEl('div', { class: 'kix-cursor' });
+    cursorEl.append(caretEl);
+    const pageEl = makeEl('div', { class: 'kix-page-paginated' });
+    const editorEl = makeEl('div', { class: 'kix-appview-editor' });
+    editorEl.append(pageEl, cursorEl);
+
+    const iframeEl = makeEl('iframe');
+    const srMenu = makeEl('button', { id: 'docs-screenreader-menu' });
+    let currentSel = { isCollapsed: true, rangeCount: 1, anchorNode: textNode, anchorOffset: 0 };
+
+    const topWin = {
+      innerWidth: 1000,
+      innerHeight: 800,
+      getComputedStyle: (el) => ({ display: 'block', visibility: 'visible', opacity: '1', ...(el === caretEl ? {} : {}) }),
+    };
+    const topDoc = {
+      activeElement: iframeEl,
+      defaultView: topWin,
+      getElementById: (id) => (id === 'docs-screenreader-menu' ? srMenu : id === 'kix-current-user-cursor-caret' ? caretEl : null),
+      querySelector: (sel) => (sel === '.kix-appview-editor' ? editorEl : null),
+      querySelectorAll: () => [],
+    };
+    iframeEl.ownerDocument = topDoc;
+
+    const childWin = {
+      frameElement: iframeEl,
+      innerWidth: 500,
+      innerHeight: 200,
+      getComputedStyle: () => ({ display: 'none', visibility: 'visible', opacity: '1' }),
+    };
+    const docBody = makeEl('body');
+    const body = makeEl('div', { contenteditable: 'true' });
+    docBody.append(body);
+    const childDoc = {
+      body: docBody,
+      activeElement: body,
+      defaultView: childWin,
+      getSelection: () => currentSel,
+    };
+    body.ownerDocument = childDoc;
+    docBody.ownerDocument = childDoc;
+    body.isContentEditable = true;
+    body.append(p);
+    Object.defineProperty(body, 'innerText', { get: () => ' \n' });
+    for (const node of [p, run, marker, textNode, br]) node.ownerDocument = childDoc;
+
+    // 1. textNode offset 0 -> caret 0
+    currentSel = { isCollapsed: true, rangeCount: 1, anchorNode: textNode, anchorOffset: 0 };
+    assert.equal(readLiveEditor.call(body).caret, 0);
+
+    // 2. textNode offset 1 -> caret 1
+    currentSel = { isCollapsed: true, rangeCount: 1, anchorNode: textNode, anchorOffset: 1 };
+    assert.equal(readLiveEditor.call(body).caret, 1);
+
+    // 3. marker element offset 0 -> caret 0
+    currentSel = { isCollapsed: true, rangeCount: 1, anchorNode: marker, anchorOffset: 0 };
+    assert.equal(readLiveEditor.call(body).caret, 0);
+
+    // 4. marker element offset 1 -> caret 1
+    currentSel = { isCollapsed: true, rangeCount: 1, anchorNode: marker, anchorOffset: 1 };
+    assert.equal(readLiveEditor.call(body).caret, 1);
+
+    // 5. invalid offset 2 on marker -> structure problem
+    currentSel = { isCollapsed: true, rangeCount: 1, anchorNode: marker, anchorOffset: 2 };
+    assert.deepEqual(readLiveEditor.call(body), { problem: 'structure' });
+  } finally {
+    globalThis.Node = originalNode;
+  }
 });

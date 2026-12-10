@@ -4,9 +4,10 @@ import { HeuristicRhythmProvider, PlanRhythmProvider } from './rhythm.ts';
 import type { RhythmProvider } from './rhythm.ts';
 import { OffscreenOnnxRhythmProvider } from './rhythm-offscreen.ts';
 import { moveBack, TypingRun } from './runner.ts';
-import type { CheckedTarget } from './runner.ts';
+import type { BreakpointSource, CheckedTarget } from './runner.ts';
 import {
   changedDocumentTab,
+  CURSOR_IN_MIDDLE_MESSAGE,
   DEFAULT_RHYTHM_SETTINGS,
   docsLocation,
   EMPTY_DRAFT,
@@ -16,6 +17,7 @@ import {
   PANEL_QUEUE,
   PANEL_STATE,
   PREFERENCES_REVIEWED,
+  REMAINDER_ALREADY_PRESENT_MESSAGE,
   RUN_CHECKPOINT,
   TypingError,
 } from './shared.ts';
@@ -24,6 +26,7 @@ import type {
   BreakpointSuggestion,
   Draft,
   PanelAction,
+  PanelQueueState,
   PanelState,
   RhythmSettings,
   RunCheckpoint,
@@ -44,16 +47,21 @@ const RETURN_RECORD = 'typingWindowReturn';
 const DEBUG_TAB = 'typingDebugTab';
 const BLUR_SETTING = 'typingPauseOnBlur';
 const RHYTHM_SETTING = 'typingRhythmSettings';
+const breakpointSaveFailure = '无法保存裁剪后的草稿，请重试。';
 const pendingNavigation = new Map<number, string>();
+const contextBreakpointSources = new WeakMap<BreakpointSuggestion, BreakpointSource>();
 let checked: CheckedTarget | undefined;
 let checking: DebuggerSession | undefined;
 let checkingTabId: number | null = null;
 let readingContext = false;
+let applyingBreakpointPromise: Promise<void> | null = null;
 let draft = EMPTY_DRAFT;
 let run: TypingRun | undefined;
 let runCheckpoint: RunCheckpoint | undefined;
 let returnRecord: WindowReturn | undefined;
 let returning = false;
+let lastBadgeText: string | null = null;
+let lastBadgeColor: string | null = null;
 let view: PanelState = {
   phase: 'idle', message: '输入文本后，把光标放在可编辑的 Google Docs 正文中，再检查插入位置。',
   sent: 0, confirmed: 0, retries: 0, total: 0, checkedTabId: null, checkedRevision: null, pauseOnBlur: false,
@@ -65,7 +73,7 @@ let view: PanelState = {
   activeRhythmEngine: null,
   rhythmFallbackReason: null,
   rhythmLatencyMs: null,
-  canResume: false, canReturn: false, accessibilityHelp: false,
+  canResume: false, canReturn: false, activeWindowId: null, accessibilityHelp: false,
   contextBefore: '', contextAfter: '', promptSnippet: '', preferencesReviewed: false,
   breakpoint: null,
   diagnostics: [],
@@ -82,7 +90,21 @@ configurePanel();
 
 function publish(change: Partial<PanelState> = {}) {
   const next = { ...view, ...change };
-  view = { ...next, canReturn: Boolean(returnRecord && !run && !returning && next.phase !== 'checking') };
+  view = {
+    ...next,
+    activeWindowId: run?.windowId ?? null,
+    canReturn: Boolean(returnRecord && !run && !returning && next.phase !== 'checking'),
+  };
+  const color = view.phase === 'reconcile' ? '#9A5B13' : view.phase === 'blocked' ? '#A33B2E' : null;
+  const text = color ? '!' : '';
+  if (text !== lastBadgeText) {
+    lastBadgeText = text;
+    void chrome.action?.setBadgeText?.({ text }).catch(() => undefined);
+  }
+  if (color && color !== lastBadgeColor) {
+    lastBadgeColor = color;
+    void chrome.action?.setBadgeBackgroundColor?.({ color }).catch(() => undefined);
+  }
   void chrome.storage.session.set({
     [PANEL_STATE]: view, [RETURN_RECORD]: returnRecord ?? null, [DEBUG_TAB]: run?.tabId ?? checkingTabId ?? null,
   }).catch(() => undefined);
@@ -171,6 +193,9 @@ function computeBreakpoint(anchor: Anchor, binding: Binding, currentDraft: Draft
   if (currentDraft.fixture || !currentDraft.text.trim()) return null;
   const match = detectDraftBreakpoint({
     docLeft: anchor.left,
+    docRight: anchor.right,
+    brailleParagraphs: anchor.brailleParagraphs,
+    canvasPosition: anchor.canvasPosition,
     rawDraft: currentDraft.text,
     draftMarkup: currentDraft.draftMarkup ?? (!currentDraft.fixture && !currentDraft.linear),
     checkpoint: runCheckpoint,
@@ -194,6 +219,16 @@ function sameDraft(left: Draft, right: Draft) {
     left.seed === right.seed &&
     left.draftMarkup === right.draftMarkup &&
     left.text === right.text;
+}
+
+function bindBreakpointSource(input: Draft, rawQueue: unknown): BreakpointSource {
+  const storedQueue = rawQueue as Partial<PanelQueueState> | undefined;
+  const active = storedQueue?.mode === 'queue' ? activeQueueItem(normalizeQueueState(storedQueue)) : undefined;
+  return {
+    draftRevision: input.revision,
+    draftText: input.text,
+    queueItemId: active?.text === input.text && active.id === storedQueue?.activeId ? active.id : null,
+  };
 }
 
 function edit(value: Draft) {
@@ -228,6 +263,7 @@ async function readContext(tabId: number | null) {
   let failure: TypingError | undefined;
   let anchor: Anchor | undefined;
   let binding: Binding | undefined;
+  let rawQueue: unknown;
   try {
     if (tabId === null) throw new TypingError('请先在当前窗口打开可编辑的 Google Docs 文档。', 'binding');
     const navigationPending = () => pendingNavigation.has(tabId);
@@ -241,6 +277,7 @@ async function readContext(tabId: number | null) {
     const current = (await readTarget(tabId, { allowHiddenBeforeFocus: true, expected: binding, navigationPending })).binding;
     if (current.windowId !== binding.windowId || !samePage(binding, current)) throw navigated;
     anchor = anchorAt(sample);
+    rawQueue = (await chrome.storage.local.get(PANEL_QUEUE))[PANEL_QUEUE];
   } catch (problem) {
     failure = problem instanceof TypingError ? problem : new TypingError('暂时无法读取当前光标位置与附近题干。', 'evidence');
   } finally {
@@ -265,7 +302,7 @@ async function readContext(tabId: number | null) {
       promptSnippet: '',
       breakpoint: null,
       message: failure?.message ?? '未能读回当前光标上下文。',
-      accessibilityHelp: failure?.kind === 'evidence',
+      accessibilityHelp: failure?.accessibilityHelp ?? false,
     });
     return;
   }
@@ -282,6 +319,7 @@ async function readContext(tabId: number | null) {
   );
   if (!stillSameChecked) checked = undefined;
   const breakpoint = computeBreakpoint(anchor, binding, draft);
+  if (breakpoint && !stillSameChecked) contextBreakpointSources.set(breakpoint, bindBreakpointSource(draft, rawQueue));
   publish({
     phase: stillSameChecked ? 'ready' : 'idle',
     ...(stillSameChecked ? {} : { checkedTabId: null, checkedRevision: null, total: 0, plannedBackspaces: 0 }),
@@ -323,6 +361,7 @@ async function check(tabId: number | null, input: Draft, preferencesReviewed: bo
     const plannedBackspaces = plan.steps.filter((step) => step.kind === 'backspace').length;
     publish({ total: plan.steps.length, plannedBackspaces });
     if (tabId === null) throw new TypingError('请先在当前窗口打开可编辑的 Google Docs 文档。', 'binding');
+    const source = bindBreakpointSource(input, (await chrome.storage.local.get(PANEL_QUEUE))[PANEL_QUEUE]);
     const navigationPending = () => pendingNavigation.has(tabId);
     const { binding } = await readTarget(tabId, { injectPageScript: true, allowHiddenBeforeFocus: true, navigationPending });
     checking = new DebuggerSession(tabId);
@@ -332,7 +371,7 @@ async function check(tabId: number | null, input: Draft, preferencesReviewed: bo
     const sample = await retryEvidence(() => reader.read());
     const current = (await readTarget(tabId, { allowHiddenBeforeFocus: true, expected: binding, navigationPending })).binding;
     if (current.windowId !== binding.windowId || !samePage(binding, current)) throw navigated;
-    checked = { binding, anchor: anchorAt(sample), plan };
+    checked = { binding, anchor: anchorAt(sample), plan, source };
   } catch (problem) {
     failure = problem instanceof TypingError ? problem : new TypingError('预检无法确认正文插入边界。', 'evidence');
   } finally {
@@ -358,7 +397,7 @@ async function check(tabId: number | null, input: Draft, preferencesReviewed: bo
       promptSnippet: '',
       breakpoint: null,
       message: failure?.message ?? '预检中断，请重新检查。',
-      accessibilityHelp: failure?.kind === 'evidence',
+      accessibilityHelp: failure?.accessibilityHelp ?? false,
     });
   } else {
     const ctx = extractCursorContext(checked.anchor.left, checked.anchor.right);
@@ -445,17 +484,13 @@ function buildRunRhythm(
   });
 }
 
-function start(tabId: number | null, input: Draft, preferencesReviewed: boolean) {
-  if (!checked || run || returning || view.phase !== 'ready') return;
-  if (!preferencesReviewed || !sameDraft(draft, input)) {
-    checked = undefined;
-    publish({ phase: 'idle', checkedTabId: null, checkedRevision: null, message: '文本或偏好确认已更改。请重新检查。' });
-    return;
-  }
-  if (checked.binding.tabId !== tabId) {
-    publish({ message: '请选择刚通过检查的文档标签页，或在当前文档重新检查。' });
-    return;
-  }
+function launchCheckedRun(
+  targetChecked: CheckedTarget,
+  activeDraft: Draft,
+  onOpened?: () => void | Promise<void>,
+  publishExtras: Partial<PanelState> = {},
+) {
+  const tabId = targetChecked.binding.tabId;
   const settings = normalizeRhythmSettings({
     engine: view.rhythmEngine,
     targetWpm: view.rhythmTargetWpm,
@@ -463,13 +498,15 @@ function start(tabId: number | null, input: Draft, preferencesReviewed: boolean)
     revisionLevel: view.revisionLevel,
   });
   let createdRun: TypingRun | undefined;
-  const targetChecked = checked;
-  const activeDraft = input;
-  const rhythm = buildRunRhythm(targetChecked, settings, input.seed, () => createdRun);
+  const rhythm = buildRunRhythm(targetChecked, settings, activeDraft.seed, () => createdRun);
   createdRun = new TypingRun({
     checked: targetChecked, existingWindow: returnRecord, pauseOnBlur: () => view.pauseOnBlur, publish,
-    navigationPending: () => tabId !== null && pendingNavigation.has(tabId),
+    navigationPending: () => pendingNavigation.has(tabId),
     rememberWindow: (record) => { returnRecord = record; publish(); },
+    onOpened: onOpened ? () => {
+      if (run !== createdRun) return;
+      return onOpened();
+    } : undefined,
     onProgress: ({ confirmed, confirmedText, total, done }) => {
       if (done) {
         saveRunCheckpoint(undefined);
@@ -491,8 +528,64 @@ function start(tabId: number | null, input: Draft, preferencesReviewed: boolean)
   });
   run = createdRun;
   checked = undefined;
-  publish({ activeRhythmEngine: null, rhythmFallbackReason: null, rhythmLatencyMs: null, breakpoint: null });
+  publish({
+    ...publishExtras,
+    activeRhythmEngine: null,
+    rhythmFallbackReason: null,
+    rhythmLatencyMs: null,
+    breakpoint: null,
+  });
   run.start();
+}
+
+function start(tabId: number | null, input: Draft, preferencesReviewed: boolean) {
+  if (!checked || run || returning || view.phase !== 'ready') return;
+  if (view.breakpoint?.remainderAlreadyPresent) {
+    publish({ message: REMAINDER_ALREADY_PRESENT_MESSAGE });
+    return;
+  }
+  if (!preferencesReviewed || !sameDraft(draft, input)) {
+    checked = undefined;
+    publish({ phase: 'idle', checkedTabId: null, checkedRevision: null, message: '文本或偏好确认已更改。请重新检查。' });
+    return;
+  }
+  if (checked.binding.tabId !== tabId) {
+    publish({ message: '请选择刚通过检查的文档标签页，或在当前文档重新检查。' });
+    return;
+  }
+  launchCheckedRun(checked, input);
+}
+
+function verifyTrimSource(expected: BreakpointSource, localStored: Record<string, unknown>): PanelQueueState | undefined {
+  const localDraft = localStored[PANEL_DRAFT] as Draft | undefined;
+  if (draft.revision !== expected.draftRevision || draft.text !== expected.draftText ||
+      (localDraft && (localDraft.revision !== expected.draftRevision || localDraft.text !== expected.draftText))) {
+    throw new Error(breakpointSaveFailure);
+  }
+  const localQueue = localStored[PANEL_QUEUE] as Partial<PanelQueueState> | undefined;
+  if (localQueue?.mode !== 'queue') return undefined;
+  const queue = normalizeQueueState(localQueue);
+  if (expected.queueItemId === null || localQueue.activeId !== expected.queueItemId ||
+      queue.activeId !== expected.queueItemId || activeQueueItem(queue).text !== expected.draftText) {
+    throw new Error(breakpointSaveFailure);
+  }
+  return queue;
+}
+
+async function persistTrimmedDraft(nextDraft: Draft, expected: BreakpointSource) {
+  const localStored = await chrome.storage.local.get([PANEL_DRAFT, PANEL_QUEUE]);
+  const queue = verifyTrimSource(expected, localStored);
+  const localUpdates: Record<string, unknown> = { [PANEL_DRAFT]: nextDraft };
+  if (queue) {
+    const active = activeQueueItem(queue);
+    active.text = nextDraft.text;
+    active.status = 'pending';
+    localUpdates[PANEL_QUEUE] = queue;
+  }
+  await chrome.storage.local.set(localUpdates);
+  draft = nextDraft;
+  runCheckpoint = undefined;
+  await chrome.storage.local.remove(RUN_CHECKPOINT).catch(() => undefined);
 }
 
 async function applyBreakpoint(requestTabId?: number | null) {
@@ -502,11 +595,20 @@ async function applyBreakpoint(requestTabId?: number | null) {
     publish({ breakpoint: null });
     return;
   }
+  if (bp.remainderAlreadyPresent) {
+    publish({ message: REMAINDER_ALREADY_PRESENT_MESSAGE });
+    return;
+  }
   if (requestTabId !== undefined && requestTabId !== null && requestTabId !== bp.tabId) {
     publish({
       breakpoint: null,
       message: '当前标签页与断点所属文档不一致，已取消续打。请重新检查光标位置。',
     });
+    return;
+  }
+  const expected = checked?.source ?? contextBreakpointSources.get(bp);
+  if (!expected) {
+    publish({ message: breakpointSaveFailure });
     return;
   }
   const draftMarkup = draft.draftMarkup ?? (!draft.fixture && !draft.linear);
@@ -528,24 +630,12 @@ async function applyBreakpoint(requestTabId?: number | null) {
     fixture: false,
     revision: crypto.randomUUID(),
   };
-  draft = nextDraft;
-  runCheckpoint = undefined;
-
-  const localStored = await chrome.storage.local.get(PANEL_QUEUE).catch(() => ({} as Record<string, unknown>));
-  const localUpdates: Record<string, unknown> = { [PANEL_DRAFT]: nextDraft };
-  if (localStored[PANEL_QUEUE]) {
-    const queue = normalizeQueueState(localStored[PANEL_QUEUE]);
-    if (queue.mode === 'queue') {
-      const active = activeQueueItem(queue);
-      active.text = nextDraft.text;
-      active.status = 'pending';
-      localUpdates[PANEL_QUEUE] = queue;
-    }
+  try {
+    await persistTrimmedDraft(nextDraft, expected);
+  } catch {
+    publish({ message: breakpointSaveFailure });
+    return;
   }
-  await Promise.all([
-    chrome.storage.local.set(localUpdates).catch(() => undefined),
-    chrome.storage.local.remove(RUN_CHECKPOINT).catch(() => undefined),
-  ]);
 
   if (checked && view.phase === 'ready' && checked.binding.tabId === bp.tabId &&
       checked.binding.fileId === bp.fileId && checked.binding.documentTab === bp.documentTab) {
@@ -557,7 +647,11 @@ async function applyBreakpoint(requestTabId?: number | null) {
         draftMarkup: nextDraft.draftMarkup ?? !nextDraft.linear,
         revisionLevel: view.revisionLevel,
       });
-      checked = { binding: checked.binding, anchor: checked.anchor, plan };
+      checked = {
+        ...checked,
+        plan,
+        source: { ...expected, draftRevision: nextDraft.revision, draftText: nextDraft.text },
+      };
       const plannedBackspaces = plan.steps.filter((step) => step.kind === 'backspace').length;
       publish({
         phase: 'ready',
@@ -584,6 +678,95 @@ async function applyBreakpoint(requestTabId?: number | null) {
     breakpoint: null,
     message: `已跳过前 ${bp.skipChars} 字（剩余 ${remaining.length} 字）。请点击「检查光标位置」确认后开始写入。`,
   });
+}
+
+async function startFromBreakpoint({
+  tabId, preferencesReviewed, draftRevision, skipChars,
+}: Extract<PanelAction, { action: 'startFromBreakpoint' }>) {
+  if (run || returning || readingContext || view.phase === 'checking') return;
+  const bp = view.breakpoint;
+  const target = checked;
+  if (!target || view.phase !== 'ready' || !bp) return;
+  if (draftRevision !== draft.revision || draftRevision !== bp.draftRevision || skipChars !== bp.skipChars) {
+    publish({ message: '断点已更改，请查看当前断点后重试。' });
+    return;
+  }
+  if (bp.remainderAlreadyPresent) {
+    publish({ message: REMAINDER_ALREADY_PRESENT_MESSAGE });
+    return;
+  }
+  if (bp.cursorInMiddle) {
+    publish({ message: CURSOR_IN_MIDDLE_MESSAGE });
+    return;
+  }
+  if (bp.alreadyComplete || bp.skipChars <= 0) return;
+  if (!preferencesReviewed) {
+    checked = undefined;
+    publish({ phase: 'idle', checkedTabId: null, checkedRevision: null, breakpoint: null, message: '文本或偏好确认已更改。请重新检查。' });
+    return;
+  }
+  if (target.binding.tabId !== tabId || bp.tabId !== tabId) {
+    publish({ message: '请选择刚通过检查的文档标签页，或在当前文档重新检查。' });
+    return;
+  }
+
+  const draftMarkup = draft.draftMarkup ?? (!draft.fixture && !draft.linear);
+  let remaining: string;
+  try {
+    remaining = sliceDraftAfterFinalChars(draft.text, bp.skipChars, draftMarkup);
+  } catch {
+    publish({ breakpoint: null });
+    return;
+  }
+  const { issue, count } = inspectText(remaining);
+  if (!remaining || issue || !count) {
+    publish({ breakpoint: null, message: '当前草稿已全部写入或剩余文本为空。' });
+    return;
+  }
+
+  const nextDraft: Draft = {
+    ...draft,
+    text: remaining,
+    fixture: false,
+    revision: crypto.randomUUID(),
+  };
+  let plan: TaskPlan;
+  try {
+    plan = compileText(nextDraft.text, {
+      fixture: false,
+      linear: nextDraft.linear,
+      seed: nextDraft.seed,
+      draftMarkup: nextDraft.draftMarkup ?? !nextDraft.linear,
+      revisionLevel: view.revisionLevel,
+    });
+  } catch (error) {
+    publish({ message: error instanceof Error ? error.message : '断点剩余文本编译失败。' });
+    return;
+  }
+
+  try {
+    const localStored = await chrome.storage.local.get([PANEL_DRAFT, PANEL_QUEUE]);
+    if (checked !== target || view.breakpoint !== bp || view.phase !== 'ready' || run || returning ||
+        readingContext || applyingBreakpointPromise) return;
+    verifyTrimSource(target.source, localStored);
+  } catch {
+    publish({ message: breakpointSaveFailure });
+    return;
+  }
+
+  const plannedBackspaces = plan.steps.filter((step) => step.kind === 'backspace').length;
+  launchCheckedRun(
+    { ...target, plan },
+    nextDraft,
+    async () => {
+      try {
+        await persistTrimmedDraft(nextDraft, target.source);
+      } catch {
+        throw new TypingError(breakpointSaveFailure, 'transport');
+      }
+    },
+    { total: plan.steps.length, plannedBackspaces },
+  );
 }
 
 async function clearStorage() {
@@ -634,6 +817,10 @@ async function returnToOriginalWindow() {
 
 async function route(request: PanelAction): Promise<PanelState> {
   await ready;
+  // Let a standalone trim finish updating its draft and check before handling queued requests.
+  while (applyingBreakpointPromise) {
+    try { await applyingBreakpointPromise; } catch { /* Process the request even if the trim failed. */ }
+  }
   switch (request.action) {
     case 'edit': edit(request.draft); break;
     case 'readContext': await readContext(request.tabId); break;
@@ -643,7 +830,15 @@ async function route(request: PanelAction): Promise<PanelState> {
     case 'resume': run?.resume(); break;
     case 'stop': run?.stop(); break;
     case 'return': await returnToOriginalWindow(); break;
-    case 'applyBreakpoint': await applyBreakpoint(request.tabId); break;
+    case 'applyBreakpoint':
+      applyingBreakpointPromise = applyBreakpoint(request.tabId);
+      try {
+        await applyingBreakpointPromise;
+      } finally {
+        applyingBreakpointPromise = null;
+      }
+      break;
+    case 'startFromBreakpoint': await startFromBreakpoint(request); break;
     case 'dismissBreakpoint': {
       if (request.clearChecked && !run) {
         checked = undefined;

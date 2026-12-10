@@ -49,6 +49,8 @@ export const PANEL_DRAFT = 'typingPanelDraft';
 export const PANEL_QUEUE = 'typingPanelQueue';
 export const PREFERENCES_REVIEWED = 'typingPreferencesReviewed';
 export const RUN_CHECKPOINT = 'typingRunCheckpoint';
+export const REMAINDER_ALREADY_PRESENT_MESSAGE = '光标后已完整包含剩余正文，请移到文末重检或先忽略后再从头重写';
+export const CURSOR_IN_MIDDLE_MESSAGE = '光标疑似在已写文字中间，请将光标移至已写正文末尾并点击「重检」，或点「从头重写」后再开始。';
 
 export interface RunCheckpoint {
   fileId: string;
@@ -71,6 +73,10 @@ export interface BreakpointSuggestion {
   totalFinalChars: number;
   alreadyComplete: boolean;
   matchedCheckpoint: boolean;
+  matchMode: 'exact' | 'aligned' | 'tail';
+  inexactChars?: number;
+  cursorInMiddle?: boolean;
+  remainderAlreadyPresent?: boolean;
   beforeTail: string;
   afterHead: string;
 }
@@ -127,6 +133,7 @@ export interface PanelState {
   rhythmLatencyMs: number | null;
   canResume: boolean;
   canReturn: boolean;
+  activeWindowId: number | null;
   contextBefore: string;
   contextAfter: string;
   promptSnippet: string;
@@ -143,6 +150,8 @@ export type PanelAction = { type: 'panel'; action: 'state' | 'pause' | 'resume' 
   | { type: 'panel'; action: 'setPauseOnBlur'; value: boolean }
   | { type: 'panel'; action: 'setRhythmSettings'; settings: Partial<RhythmSettings> }
   | { type: 'panel'; action: 'applyBreakpoint'; tabId?: number | null }
+  | { type: 'panel'; action: 'startFromBreakpoint'; tabId: number | null; preferencesReviewed: boolean;
+      draftRevision: string; skipChars: number }
   | { type: 'panel'; action: 'dismissBreakpoint'; clearChecked?: boolean }
   | { type: 'panel'; action: 'clearStorage' };
 
@@ -194,10 +203,18 @@ export function docsLocation(href: string | undefined) {
 
 export class TypingError extends Error {
   readonly kind: 'binding' | 'environment' | 'evidence' | 'transport' | 'loading' | 'conversion';
+  readonly transient: boolean;
+  readonly accessibilityHelp: boolean;
 
-  constructor(message: string, kind: TypingError['kind']) {
+  constructor(
+    message: string,
+    kind: TypingError['kind'],
+    options?: { transient?: boolean; accessibilityHelp?: boolean },
+  ) {
     super(message);
     this.kind = kind;
+    this.transient = options?.transient ?? false;
+    this.accessibilityHelp = options?.accessibilityHelp ?? (kind === 'evidence');
   }
 }
 

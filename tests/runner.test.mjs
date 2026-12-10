@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { FixedRhythmProvider } from '../src/rhythm.ts';
-import { TypingRun } from '../src/runner.ts';
+import { ExtensionRunnerHost, TypingRun } from '../src/runner.ts';
 import { anchorAt, compilePlan, compileText } from '../src/trajectory.ts';
 
 function createFakeEnvironment(initialText = 'Before ', initialCaret = 7, options = {}) {
@@ -237,6 +237,7 @@ function runTyping(env, plan, rhythm = new FixedRhythmProvider(5, 5), extraOptio
       states.push(latestState);
     },
     rememberWindow() {},
+    onOpened: extraOptions.onOpened,
     onProgress: extraOptions.onProgress,
     finished() {
       finishedResolve();
@@ -809,4 +810,462 @@ test('TypingRun enforces single retry budget across suppressed-key pause/resume,
   ordinaryHandle.runner.stop();
   await ordinaryHandle.done;
   assert(unreadableBeforeConfirm >= 1);
+});
+
+test('TypingRun normalizes trailing Braille NBSP at cursor boundary without deadlocking', async () => {
+  const env = createFakeEnvironment('questions.\u00a0', 11, {
+    braille: true,
+    onKeyDown() {
+      // Simulate Docs Braille mirror normalizing trailing NBSP into ASCII space after typing starts.
+      if (env.text.startsWith('questions.\u00a0')) {
+        // Update via helper hook exposed below
+        env.normalizeLeadingNbsp?.();
+      }
+    },
+  });
+  // Add small test helper on client to mutate simulated buffer on first key
+  let normalizedOnce = false;
+  const origHostCreate = env.host.createCdpClient.bind(env.host);
+  const client = origHostCreate();
+  const origSend = client.sendCommand.bind(client);
+  client.sendCommand = async (method, params) => {
+    const res = await origSend(method, params);
+    if (!normalizedOnce && method === 'Input.dispatchKeyEvent' && params?.type === 'keyDown') {
+      normalizedOnce = true;
+    }
+    if (normalizedOnce && method === 'Runtime.callFunctionOn' && res?.result?.value?.text) {
+      res.result.value = {
+        ...res.result.value,
+        text: res.result.value.text.replace('questions.\u00a0', 'questions. '),
+        ...(res.result.value.paragraphAXText ? {
+          paragraphAXText: res.result.value.paragraphAXText.replace('questions.\u00a0', 'questions. '),
+        } : {}),
+      };
+    }
+    if (normalizedOnce && method === 'Accessibility.getPartialAXTree' && res?.nodes?.[0]?.value?.value) {
+      res.nodes[0].value.value = res.nodes[0].value.value.replace('questions.\u00a0', 'questions. ');
+    }
+    return res;
+  };
+
+  const handle = runTyping(env, compileText('We agree.', { linear: true }), new FixedRhythmProvider(10, 5));
+  handle.runner.start();
+  await handle.done;
+  assert.equal(handle.latest().phase, 'complete');
+  assert.equal(handle.latest().confirmed, 'We agree.'.length);
+  assert.equal(env.text, 'questions.\u00a0We agree.');
+});
+
+test('TypingRun recovers and self-heals after transient read race, AX lag, or brief scroll canvasCaret without poisoning retry', async () => {
+  // 1. Transient mid-read race ('本次读取期间正文或光标发生了变化。') + dropped key 'b'
+  const envRace = createFakeEnvironment('', 0, { dropOnce: 'b' });
+  const origRaceClient = envRace.host.createCdpClient();
+  const origRaceSend = origRaceClient.sendCommand.bind(origRaceClient);
+  let dispatchedFirstBatch1 = false;
+  const raceSamples = [];
+  origRaceClient.sendCommand = async (method, params) => {
+    if (method === 'Input.dispatchKeyEvent' && params?.key === 'c') dispatchedFirstBatch1 = true;
+    const response = await origRaceSend(method, params);
+    if (dispatchedFirstBatch1 && raceSamples.length < 3) {
+      if (method === 'Runtime.callFunctionOn') {
+        if (raceSamples.length === 0) {
+          response.result.value.text = 'a';
+          response.result.value.caret = 1;
+        }
+        raceSamples.push(`DOM:${response.result.value.text}`);
+      } else if (method === 'Accessibility.getPartialAXTree') {
+        response.nodes[0].value.value = 'a';
+        raceSamples.push('AX:a');
+      }
+    }
+    return response;
+  };
+  const handleRace = runTyping(envRace, compileText('abc', { linear: true }), new FixedRhythmProvider(10, 5));
+  handleRace.runner.start();
+  await handleRace.done;
+  assert.equal(handleRace.latest().phase, 'complete');
+  assert.equal(handleRace.latest().retries, 1);
+  assert.equal(envRace.text, 'abc');
+  assert.deepEqual(raceSamples, ['DOM:a', 'AX:a', 'DOM:ac']);
+
+  // 2. Transient AX tree mismatch + dropped key 'b'
+  const envAx = createFakeEnvironment('', 0, { dropOnce: 'b' });
+  const origAxClient = envAx.host.createCdpClient();
+  const origAxSend = origAxClient.sendCommand.bind(origAxClient);
+  let dispatchedFirstBatch2 = false;
+  let injectedAxLag = false;
+  origAxClient.sendCommand = async (method, params) => {
+    if (method === 'Input.dispatchKeyEvent' && params?.key === 'c') dispatchedFirstBatch2 = true;
+    const res = await origAxSend(method, params);
+    if (dispatchedFirstBatch2 && !injectedAxLag && method === 'Accessibility.getPartialAXTree') {
+      injectedAxLag = true;
+      res.nodes[0].value.value = 'stale';
+    }
+    return res;
+  };
+  const handleAx = runTyping(envAx, compileText('abc', { linear: true }), new FixedRhythmProvider(10, 5));
+  handleAx.runner.start();
+  await handleAx.done;
+  assert.equal(handleAx.latest().phase, 'complete');
+  assert.equal(handleAx.latest().retries, 1);
+  assert.equal(envAx.text, 'abc');
+
+  // 3. Transient canvasCaret during scroll + dropped key 'b' -> recovers; persistent canvasCaret -> pauses in reconcile
+  const envCaret = createFakeEnvironment('', 0, { dropOnce: 'b' });
+  const origCaretClient = envCaret.host.createCdpClient();
+  const origCaretSend = origCaretClient.sendCommand.bind(origCaretClient);
+  let dispatchedFirstBatch3 = false;
+  let transientCaretLeft = 2;
+  origCaretClient.sendCommand = async (method, params) => {
+    if (method === 'Input.dispatchKeyEvent' && params?.key === 'c') dispatchedFirstBatch3 = true;
+    if (dispatchedFirstBatch3 && transientCaretLeft > 0 && method === 'Runtime.callFunctionOn') {
+      transientCaretLeft--;
+      return { result: { value: { problem: 'canvasCaret' } } };
+    }
+    return origCaretSend(method, params);
+  };
+  const handleCaret = runTyping(envCaret, compileText('abc', { linear: true }), new FixedRhythmProvider(10, 5));
+  handleCaret.runner.start();
+  await handleCaret.done;
+  assert.equal(handleCaret.latest().phase, 'complete');
+  assert.equal(handleCaret.latest().retries, 1);
+  assert.equal(envCaret.text, 'abc');
+});
+
+test('TypingRun logs mismatches from the actual read-window start and includes a recovery hint on veto', async () => {
+  // Suppress 'x' so retry happens and fails -> retryVetoed=true -> reconcile with mismatch detail & accessibilityHelp=false
+  const env = createFakeEnvironment('Hi ', 3, {
+    dropPredicate: (params) => params.key === 'x',
+  });
+  const handle = runTyping(env, compileText('x', { linear: true }), new FixedRhythmProvider(10, 5));
+  handle.runner.start();
+  await waitFor(() => handle.latest().phase === 'reconcile');
+  const state = handle.latest();
+  assert.equal(state.accessibilityHelp, false);
+  assert.match(state.message, /检查光标位置/);
+  const detail = state.diagnostics.find((entry) => entry.event === '核对失配详情')?.detail ?? '';
+  assert.match(detail, /editorNodeMatch=true/);
+  assert.match(detail, /len 3 vs 4/);
+  assert.doesNotMatch(detail, /diff@0: U\+0048 vs U\+0069/);
+  handle.runner.stop();
+  await handle.done;
+});
+
+test('TypingRun skips a normalized Braille boundary space in mismatch diagnostics', async () => {
+  const env = createFakeEnvironment('Hi ', 3, {
+    braille: true,
+    dropPredicate: ({ key }) => key === 'b',
+  });
+  env.anchor.left = 'Hi\u00a0';
+  const handle = runTyping(env, compileText('abc', { linear: true }));
+  handle.runner.start();
+  try {
+    await waitFor(() => handle.latest().phase === 'reconcile');
+    const detail = handle.latest().diagnostics.find((entry) => entry.event === '核对失配详情')?.detail ?? '';
+    assert.match(detail, /diff@4: U\+0063 vs U\+0062/);
+  } finally {
+    handle.runner.stop();
+    await handle.done;
+  }
+});
+
+test('TypingRun logs whole Unicode code points at either half of a surrogate pair', async () => {
+  for (const { initial, observed, mismatch } of [
+    { initial: 'Hi ', observed: 'Hi 😀', mismatch: 'diff@3: U+1F600 vs U+0078' },
+    { initial: 'Hi 😁 ', observed: 'Hi 😀 x', mismatch: 'diff@4: U+1F600 vs U+1F601' },
+  ]) {
+    const env = createFakeEnvironment(initial, initial.length);
+    const originalSend = env.client.sendCommand.bind(env.client);
+    env.client.sendCommand = async (method, params) => {
+      const response = await originalSend(method, params);
+      if (env.text.endsWith('x')) {
+        if (method === 'Runtime.callFunctionOn') {
+          response.result.value.text = observed;
+          response.result.value.caret = observed.length;
+        } else if (method === 'Accessibility.getPartialAXTree') {
+          response.nodes[0].value.value = observed;
+        }
+      }
+      return response;
+    };
+
+    const handle = runTyping(env, compileText('x', { linear: true }));
+    handle.runner.start();
+    try {
+      await waitFor(() => handle.latest().phase === 'reconcile');
+      const detail = handle.latest().diagnostics.find((entry) => entry.event === '核对失配详情')?.detail ?? '';
+      assert(detail.endsWith(mismatch), detail);
+    } finally {
+      handle.runner.stop();
+      await handle.done;
+    }
+  }
+});
+
+test('TypingRun requires two matching recovery samples after a transient AX mismatch', async () => {
+  for (const transientReads of [2, 1]) {
+    const env = createFakeEnvironment('', 0, { dropOnce: 'b' });
+    const originalSend = env.client.sendCommand.bind(env.client);
+    const handle = runTyping(env, compileText('abc', { linear: true }), new FixedRhythmProvider(10, 5));
+    let stabilityReads = 0;
+    env.client.sendCommand = async (method, params) => {
+      const response = await originalSend(method, params);
+      if (method === 'Accessibility.getPartialAXTree' && handle.latest().message?.includes('正在确认当前落地状态')) {
+        stabilityReads++;
+        if (stabilityReads <= transientReads) response.nodes[0].value.value = 'stale';
+      }
+      return response;
+    };
+
+    const expectedPhase = transientReads === 2 ? 'reconcile' : 'complete';
+    handle.runner.start();
+    try {
+      await waitFor(() => handle.latest().phase === expectedPhase);
+      assert.equal(stabilityReads, 3);
+      const backspaces = env.keyEvents.filter((event) => event.type === 'rawKeyDown' && event.key === 'Backspace');
+      if (transientReads === 2) {
+        const state = handle.latest();
+        assert.equal(state.retries, 0);
+        assert.equal(state.accessibilityHelp, false);
+        assert(state.diagnostics.some((entry) => entry.event === '核对失配详情'));
+        assert.equal(backspaces.length, 0);
+        assert.equal(env.text, 'ac');
+      } else {
+        assert.equal(handle.latest().retries, 1);
+        assert.equal(backspaces.length, 1);
+        assert.equal(env.text, 'abc');
+      }
+    } finally {
+      if (handle.latest().phase !== 'complete') handle.runner.stop();
+      await handle.done;
+    }
+  }
+});
+
+test('ExtensionRunnerHost.moveToWindow exits Mac fullscreen into a comfortable normal window', async () => {
+  const originalChrome = globalThis.chrome;
+  const createdCalls = [];
+  const updatedCalls = [];
+  globalThis.chrome = {
+    tabs: {
+      async get(tabId) {
+        return {
+          id: tabId,
+          windowId: 10,
+          url: 'https://docs.google.com/document/d/doc-fs/edit?tab=t.0',
+          status: 'complete',
+          active: true,
+          discarded: false,
+          frozen: false,
+          index: 1,
+          pinned: false,
+          groupId: -1,
+        };
+      },
+      async sendMessage() {
+        return {
+          instance: 'inst-1',
+          url: 'https://docs.google.com/document/d/doc-fs/edit?tab=t.0',
+          documentTabMarker: 't.0',
+          ambiguousTab: false,
+          visible: true,
+          guarded: false,
+        };
+      },
+    },
+    webNavigation: {
+      async getFrame() {
+        return { documentId: 'doc-id-fs', documentLifecycle: 'active', errorOccurred: false };
+      },
+    },
+    windows: {
+      async get(windowId) {
+        return { id: windowId, type: 'normal', state: 'fullscreen', focused: true, width: 1512, height: 982 };
+      },
+      async create(opts) {
+        createdCalls.push(opts);
+        return { id: 20, state: 'fullscreen' };
+      },
+      async update(windowId, opts) {
+        updatedCalls.push({ windowId, opts });
+        return { id: windowId, state: 'normal' };
+      },
+    },
+  };
+  try {
+    const host = new ExtensionRunnerHost();
+    const binding = {
+      tabId: 5,
+      windowId: 10,
+      fileId: 'doc-fs',
+      documentTab: 't.0',
+      documentId: 'doc-id-fs',
+      page: {
+        instance: 'inst-1',
+        url: 'https://docs.google.com/document/d/doc-fs/edit?tab=t.0',
+        documentTabMarker: 't.0',
+        ambiguousTab: false,
+        visible: true,
+        guarded: false,
+      },
+    };
+    const placement = await host.moveToWindow({
+      binding,
+      navigationPending: () => false,
+      checkpoint: () => {},
+      setMoving: () => {},
+    });
+    assert(placement);
+    assert.equal(placement.binding.windowId, 20);
+    assert.deepEqual(createdCalls[0], {
+      tabId: 5,
+      type: 'normal',
+      state: 'normal',
+      focused: true,
+      width: Math.round(1512 * 0.88),
+      height: Math.round(982 * 0.86),
+    });
+    assert.deepEqual(updatedCalls[0], { windowId: 20, opts: { state: 'normal', focused: true } });
+  } finally {
+    globalThis.chrome = originalChrome;
+  }
+});
+
+test('TypingRun blocks period self-healing across domain batch boundary while healing safe sentence period', async () => {
+  // 1. Domain "example.com" with dropped 'a' in batch "example." must NOT self-heal because nextChar is 'c'
+  const domainEnv = createFakeEnvironment('', 0, { dropOnce: 'a' });
+  const domainHandle = runTyping(domainEnv, compileText('example.com', { linear: true }), new FixedRhythmProvider(10, 5));
+  domainHandle.runner.start();
+  await waitFor(() => domainHandle.latest().phase === 'reconcile');
+  assert.equal(domainHandle.latest().retries, 0);
+  assert.equal(domainEnv.text, 'exmple.');
+  domainHandle.runner.stop();
+  await domainHandle.done;
+
+  // 2. Sentence ending "unfold. Next" with dropped 'd' self-heals cleanly because nextChar is ' '
+  const sentenceEnv = createFakeEnvironment('', 0, { dropOnce: 'd' });
+  const sentenceHandle = runTyping(sentenceEnv, compileText('unfold. Next', { linear: true }), new FixedRhythmProvider(10, 5));
+  sentenceHandle.runner.start();
+  await sentenceHandle.done;
+  assert.equal(sentenceHandle.latest().phase, 'complete');
+  assert.equal(sentenceHandle.latest().retries, 1);
+  assert.equal(sentenceEnv.text, 'unfold. Next');
+});
+
+test('TypingRun blocks period recovery inside live domains and after an existing URL prefix', async () => {
+  for (const { left, right, draft, dropOnce, observed } of [
+    { left: '', right: 'com', draft: 'example. Next', dropOnce: 'a', observed: 'exmple.com' },
+    { left: 'https://example.', right: '', draft: 'org.', dropOnce: 'r', observed: 'https://example.og.' },
+  ]) {
+    const env = createFakeEnvironment(left + right, left.length, { dropOnce });
+    const handle = runTyping(env, compileText(draft, { linear: true }), new FixedRhythmProvider(10, 5));
+    handle.runner.start();
+    try {
+      await waitFor(() => handle.latest().phase === 'reconcile');
+      assert.equal(handle.latest().retries, 0);
+      assert.equal(env.text, observed);
+      assert(!env.keyEvents.some((event) => event.key === 'Backspace'));
+    } finally {
+      if (handle.latest().phase !== 'complete') handle.runner.stop();
+      await handle.done;
+    }
+  }
+});
+
+test('TypingRun invokes onOpened only after initial body verification passes', async () => {
+  // 1. Pre-open failure (initial verifyBody fails) must NOT invoke onOpened
+  const failEnv = createFakeEnvironment('Before ', 7);
+  failEnv.setFailReadUntilResync(true);
+  let failOpenedCalls = 0;
+  let failFinished;
+  const failDone = new Promise((resolve) => { failFinished = resolve; });
+  let failState = { phase: 'idle' };
+  const failRunner = new TypingRun({
+    checked: { binding: failEnv.binding, anchor: failEnv.anchor, plan: compileText('Hi', { linear: true }) },
+    pauseOnBlur: () => false,
+    navigationPending: () => false,
+    publish(change) { failState = { ...failState, ...change }; },
+    rememberWindow() {},
+    onOpened() { failOpenedCalls++; },
+    finished() { failFinished(); },
+    host: failEnv.host,
+    rhythm: new FixedRhythmProvider(5, 5),
+  });
+  failRunner.start();
+  await failDone;
+  assert.equal(failState.phase, 'blocked');
+  assert.equal(failOpenedCalls, 0);
+
+  // 2. Normal run invokes onOpened exactly once before dispatching first batch
+  const okEnv = createFakeEnvironment('Before ', 7);
+  const events = [];
+  let okOpenedCalls = 0;
+  let okFinished;
+  const okDone = new Promise((resolve) => { okFinished = resolve; });
+  let okState = { phase: 'idle' };
+  const origCreate = okEnv.host.createCdpClient.bind(okEnv.host);
+  const okClient = origCreate();
+  const origSend = okClient.sendCommand.bind(okClient);
+  okClient.sendCommand = async (method, params) => {
+    if (method === 'Input.dispatchKeyEvent') events.push('dispatch');
+    return origSend(method, params);
+  };
+  okEnv.host.createCdpClient = () => okClient;
+  const okRunner = new TypingRun({
+    checked: { binding: okEnv.binding, anchor: okEnv.anchor, plan: compileText('Hi', { linear: true }) },
+    pauseOnBlur: () => false,
+    navigationPending: () => false,
+    publish(change) { okState = { ...okState, ...change }; },
+    rememberWindow() {},
+    onOpened() {
+      okOpenedCalls++;
+      events.push('onOpened');
+    },
+    finished() { okFinished(); },
+    host: okEnv.host,
+    rhythm: new FixedRhythmProvider(5, 5),
+  });
+  okRunner.start();
+  await okDone;
+  assert.equal(okState.phase, 'complete');
+  assert.equal(okOpenedCalls, 1);
+  assert.equal(events[0], 'onOpened');
+  assert.equal(okEnv.text, 'Before Hi');
+});
+
+test('TypingRun rolls back an onOpened rejection before dispatch or checkpoint progress', async () => {
+  const env = createFakeEnvironment('Before ', 7);
+  const progress = [];
+  let openCalls = 0;
+  let movesBack = 0;
+  env.host.moveBack = async () => {
+    movesBack++;
+    return true;
+  };
+  const handle = runTyping(env, compileText('Hi', { linear: true }), new FixedRhythmProvider(5, 5), {
+    async onOpened() {
+      openCalls++;
+      throw new Error('storage write failed');
+    },
+    onProgress(update) {
+      progress.push(update);
+    },
+  });
+  handle.runner.start();
+  try {
+    await waitFor(() => ['blocked', 'paused'].includes(handle.latest().phase));
+    assert.equal(handle.latest().phase, 'blocked');
+    assert.equal(openCalls, 1);
+    assert.equal(movesBack, 1);
+    assert.equal(handle.latest().canResume, false);
+    assert(!handle.states.some((state) => state.phase === 'running'));
+    assert.deepEqual(progress, []);
+    assert.deepEqual(env.keyEvents, []);
+    assert.equal(env.text, 'Before ');
+    assert.equal(env.attached, false);
+    assert.equal(env.guarded, false);
+  } finally {
+    if (handle.latest().phase === 'paused') handle.runner.stop();
+    await handle.done;
+  }
 });

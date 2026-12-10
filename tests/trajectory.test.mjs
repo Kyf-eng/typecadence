@@ -98,6 +98,26 @@ test('cropped Braille reads require same editor, current edit and a unique overl
   assert.equal(matchWindow(repeatedCrop, anchor, repeated + 'A', { start: 0, end: repeated.length }, repeated), undefined);
 });
 
+test('cropped Braille overlaps must be unique after normalizing spaces and quotes', () => {
+  for (const [originalText, croppedText] of [
+    ['This same sentence. X More prose. This same sentence.\u00a0', 'This same sentence. X'],
+    ['This “same sentence.” X More prose. This "same sentence." ', 'This "same sentence." X'],
+  ]) {
+    const caret = originalText.length;
+    const original = { text: originalText, caret, editorNode: 12, canvasPosition: '0:120:40', brailleParagraphs: true };
+    const anchor = anchorAt(original);
+    const previous = { start: 0, end: caret };
+    const crop = { ...original, text: croppedText, caret: croppedText.length, canvasPosition: '1:80:40' };
+    assert.equal(anchor.brailleParagraphs, true);
+    assert.equal(matchWindow(crop, anchor, 'X', previous, '', caret), undefined);
+    assert.equal(extractBatchActualSlice(crop, anchor, '', caret, previous), undefined);
+
+    const full = { ...original, text: originalText + 'X', caret: caret + 1 };
+    assert.deepEqual(matchWindow(full, anchor, 'X', previous, '', caret), { start: 0, end: caret + 1 });
+    assert.deepEqual(extractBatchActualSlice(full, anchor, '', caret, previous), { actualSlice: 'X', docStart: 0 });
+  }
+});
+
 test('only actual Docs editor URLs are accepted and the inner document tab is retained', () => {
   assert.deepEqual(docsLocation('https://docs.google.com/document/u/2/d/abc-/edit?tab=t.extra'),
     { fileId: 'abc-', documentTab: 't.extra' });
@@ -484,6 +504,7 @@ test('detectDraftBreakpoint matches uncropped, smart-quote/NBSP, checkpoint-assi
     docLeft: croppedDocLeft,
     rawDraft: longEssay,
     draftMarkup: true,
+    brailleCropped: true,
   });
   assert(croppedMatch);
   assert.equal(croppedMatch.skipChars, cutAt);
@@ -543,4 +564,596 @@ test('sliceDraftAfterFinalChars preserves [[draft: ... => ...]] markup after bre
 
   // Slice to completion returns empty string
   assert.equal(sliceDraftAfterFinalChars(raw, fullPreview.length, true), '');
+});
+
+test('Braille boundary spaces allow bidirectional NBSP <-> ASCII space around insertion while protecting distant text', () => {
+  // 1. Trailing 1-space NBSP at left boundary normalized to ASCII space after first word
+  const anchor1 = anchorAt({ text: 'questions.\u00a0', caret: 11, editorNode: 14, brailleParagraphs: true });
+  const after1 = { text: 'questions. We', caret: 13, editorNode: 14, brailleParagraphs: true };
+  assert.equal(matchesBody(after1, anchor1, 'We'), true);
+  assert.equal(matchesBody({ ...after1, brailleParagraphs: false }, anchor1, 'We'), false);
+  assert.deepEqual(
+    extractBatchActualSlice(after1, anchor1, '', 11, { start: 0, end: 11 }),
+    { actualSlice: 'We', docStart: 0 },
+  );
+
+  // 2. Trailing 2 spaces (' \u00a0' <-> '\u00a0 ' / '  ') + right boundary leading space
+  const anchor2 = anchorAt({
+    text: 'questions. \u00a0\u00a0after',
+    caret: 12,
+    editorNode: 14,
+    brailleParagraphs: true,
+  });
+  const after2 = {
+    text: 'questions.\u00a0 We\u00a0\u00a0after',
+    caret: 15,
+    editorNode: 14,
+    brailleParagraphs: true,
+  };
+  assert.equal(matchesBody(after2, anchor2, 'We '), true);
+  assert.equal(describeDifference(after2, anchor2, 'We '), undefined);
+  assert.equal(
+    describeDifference({ ...after2, text: 'questions.\u00a0 Wx\u00a0\u00a0after' }, anchor2, 'We '),
+    '新增正文第 2 个字符起有差异。预期 "e "，实际读到 "x\u00a0"。请检查 Docs 自动更正和替换设置。',
+  );
+  assert.deepEqual(
+    extractBatchActualSlice(
+      { ...after2, text: 'questions.\u00a0 W\u00a0after', caret: 13 },
+      anchor2,
+      '',
+      12,
+      { start: 0, end: anchor2.left.length + anchor2.right.length },
+    ),
+    { actualSlice: 'W', docStart: 0 },
+  );
+
+  // 3. Cropped Braille window with boundary NBSP flip on both left prefix and right tail
+  const longLeft = 'Unique paragraph prefix before questions. \u00a0';
+  const longRight = '\u00a0after remaining tail';
+  const croppedAnchor = anchorAt({
+    text: longLeft + longRight,
+    caret: longLeft.length,
+    editorNode: 14,
+    canvasPosition: '0:120:40',
+    brailleParagraphs: true,
+  });
+  const croppedSnap = {
+    text: longLeft.slice(10).replace(' \u00a0', '\u00a0 ') + 'Wx' + '\u00a0after',
+    caret: longLeft.length - 10 + 2,
+    editorNode: 14,
+    canvasPosition: '1:80:40',
+    brailleParagraphs: true,
+  };
+  assert.deepEqual(
+    extractBatchActualSlice(
+      croppedSnap,
+      croppedAnchor,
+      '',
+      longLeft.length,
+      { start: 5, end: longLeft.length + longRight.length },
+    ),
+    { actualSlice: 'Wx', docStart: 10 },
+  );
+
+  // 4. Distant NBSP outside boundary remains strictly rejected
+  assert.equal(
+    matchesBody(
+      { text: 'Far\u00a0away questions. We', caret: 22, editorNode: 14, brailleParagraphs: true },
+      anchorAt({ text: 'Far away questions.\u00a0', caret: 20, editorNode: 14, brailleParagraphs: true }),
+      'We',
+    ),
+    false,
+  );
+});
+
+test('planBatchRecovery allows harmless word-final period while blocking ellipsis, decimals, lists, and domains', () => {
+  // Harmless word-final period: unfold. -> unfol.
+  assert.deepEqual(
+    planBatchRecovery({ actualSlice: 'unfol.', expectedSlice: 'unfold.', beforeSlice: '', braille: false }),
+    { kind: 'heal', reactionDelayMs: 280, backspaces: 1, text: 'd.' },
+  );
+
+  // Dangerous period shapes must remain blocked to reconcile
+  assert.equal(
+    planBatchRecovery({ actualSlice: 'en..', expectedSlice: 'end..', beforeSlice: '', braille: false }).kind,
+    'reconcile',
+  );
+  assert.equal(
+    planBatchRecovery({ actualSlice: '1.', expectedSlice: '12.', beforeSlice: '', braille: false }).kind,
+    'reconcile',
+  );
+  assert.equal(
+    planBatchRecovery({ actualSlice: 'a.cm', expectedSlice: 'a.com', beforeSlice: '', braille: false }).kind,
+    'reconcile',
+  );
+  assert.equal(
+    planBatchRecovery({ actualSlice: '.', expectedSlice: 'a.', beforeSlice: '', braille: false }).kind,
+    'reconcile',
+  );
+  assert.equal(
+    planBatchRecovery({ actualSlice: 'http://a.', expectedSlice: 'http://b.', beforeSlice: '', braille: false }).kind,
+    'reconcile',
+  );
+});
+
+test('detectDraftBreakpoint supports typographic punctuation, full-scan L2 alignment, back-deletion, L3 tail, L4 cursorInMiddle, and 64k non-ws perf', () => {
+  // 1. Typographic dash/ellipsis normalization
+  const typoPunctDraft = 'First point -- clear... and wait - done. Next sentence follows.';
+  const punctMatch = detectDraftBreakpoint({
+    docLeft: 'First point \u2014 clear\u2026 and wait \u2013 done.',
+    rawDraft: typoPunctDraft,
+    draftMarkup: false,
+  });
+  assert(punctMatch);
+  assert.equal(punctMatch.matchMode, 'exact');
+  assert.equal(punctMatch.skipChars, 'First point -- clear... and wait - done.'.length);
+
+  // 2. Trailing 1-2 spaces absorbed after user deletion
+  const spaceDraft = 'Hello world today\nSecond paragraph starts here.';
+  const spaceMatch = detectDraftBreakpoint({
+    docLeft: 'Hello world today  ',
+    rawDraft: spaceDraft,
+    draftMarkup: false,
+  });
+  assert(spaceMatch);
+  assert.equal(spaceMatch.skipChars, 'Hello world today'.length);
+
+  // 3. L2 full-scan alignment with prompt header + 1-2 mid-text diffs + user back-deletion
+  const essay = 'The architecture of local neural timing models keeps inference private inside the browser. ' +
+    'Each keystroke batch verifies against the live accessibility tree before moving forward. ' +
+    'Careful recovery handles brief rendering delays without duplicating characters.';
+  const docWithEdits = 'Question 1: Explain local typing safety.\n' +
+    'The architecture of local nurral timing models keeps inference private inside the browser. ' +
+    'Each keystroke batch verifis against the live accessibility';
+  const expectedCut = ('The architecture of local neural timing models keeps inference private inside the browser. ' +
+    'Each keystroke batch verifies against the live accessibility').length;
+  const aligned = detectDraftBreakpoint({
+    docLeft: docWithEdits,
+    rawDraft: essay,
+    draftMarkup: false,
+  });
+  assert(aligned);
+  assert.equal(aligned.matchMode, 'aligned');
+  assert.equal(aligned.skipChars, expectedCut);
+  assert(aligned.inexactChars && aligned.inexactChars > 0);
+
+  // 4. Checkpoint back-deletion below cpLen with preceding prompt text (e.g. 20 chars -> 12 chars)
+  const cpDraft = 'Answer starts cleanly and continues.';
+  const cpObj = {
+    fileId: 'doc-cp',
+    documentTab: 't.0',
+    finalText: cpDraft,
+    confirmedText: cpDraft.slice(0, 20),
+  };
+  const backDelMatch = detectDraftBreakpoint({
+    docLeft: 'Prompt question line:\n' + cpDraft.slice(0, 12),
+    rawDraft: cpDraft,
+    draftMarkup: false,
+    checkpoint: cpObj,
+    fileId: 'doc-cp',
+    documentTab: 't.0',
+  });
+  assert(backDelMatch);
+  assert.equal(backDelMatch.skipChars, 12);
+  assert.equal(backDelMatch.matchedCheckpoint, false);
+
+  // 5. L3 cropped Braille window (first ~100 chars cropped off) with an earlier typo inside the cropped window
+  const croppedWithTypo = 'browser. Each keystrke batch verifies against the live accessibility ';
+  const l3Match = detectDraftBreakpoint({
+    docLeft: croppedWithTypo,
+    rawDraft: essay,
+    draftMarkup: false,
+    brailleParagraphs: true,
+    canvasPosition: '1:100:96',
+  });
+  assert(l3Match);
+  assert.equal(l3Match.matchMode, 'tail');
+  assert.equal(
+    l3Match.skipChars,
+    ('The architecture of local neural timing models keeps inference private inside the browser. ' +
+      'Each keystroke batch verifies against the live accessibility ').length,
+  );
+
+  // 6. L4 cursorInMiddle flag when docRight overlaps remaining draft
+  const midCursorMatch = detectDraftBreakpoint({
+    docLeft: 'The architecture of local neural timing models keeps ',
+    docRight: 'inference private inside the browser.',
+    rawDraft: essay,
+    draftMarkup: false,
+  });
+  assert(midCursorMatch);
+  assert.equal(midCursorMatch.cursorInMiddle, true);
+  assert.equal(midCursorMatch.remainderAlreadyPresent, undefined);
+
+  const endCursorMatch = detectDraftBreakpoint({
+    docLeft: 'The architecture of local neural timing models keeps ',
+    docRight: '\nUnrelated notes below.',
+    rawDraft: essay,
+    draftMarkup: false,
+  });
+  assert(endCursorMatch);
+  assert.equal(endCursorMatch.cursorInMiddle, undefined);
+
+  // 7. 64k repeated non-whitespace pattern must reject quickly in O(N + M)
+  const hugePattern = 'abcdefgh'.repeat(8000);
+  const t0 = performance.now();
+  const hugePatternMatch = detectDraftBreakpoint({
+    docLeft: hugePattern + 'x',
+    rawDraft: hugePattern + 'y',
+    draftMarkup: false,
+  });
+  const elapsedMs = performance.now() - t0;
+  assert.equal(hugePatternMatch, null);
+  assert(elapsedMs < 250, `Expected linear-time <250ms, took ${elapsedMs}ms`);
+});
+
+test('detectDraftBreakpoint prefers L2 over weak checkpoint suffix, blocks ambiguous exact matches, blocks repeated L3 spans, and warns on short full remainders', () => {
+  // P1 #1: Weak checkpoint suffix ("The ") must not preempt L2 full alignment at offset 83
+  const p1Draft = 'The quick brown fox jumps over the lazy dog. Then it continued smoothly toward The end of the story.';
+  const p1DocLeft = 'The quikc brown fox jumps over the lazy dog. Then it continued smoothly toward The ';
+  const p1Match = detectDraftBreakpoint({
+    docLeft: p1DocLeft,
+    rawDraft: p1Draft,
+    draftMarkup: false,
+    checkpoint: {
+      fileId: 'doc-weak-cp',
+      documentTab: 't.0',
+      finalText: p1Draft,
+      confirmedText: 'The quick brown fox jumps over the lazy dog.',
+    },
+    fileId: 'doc-weak-cp',
+    documentTab: 't.0',
+  });
+  assert(p1Match);
+  assert.equal(p1Match.matchMode, 'aligned');
+  assert.equal(p1Match.skipChars, 'The quick brown fox jumps over the lazy dog. Then it continued smoothly toward The '.length);
+
+  // P1 #2: Ambiguous L1 exact match in cropped readback must not fall through to L2 and pick first match
+  const ambiguousDraft = 'Part one. Shared sentence that appears twice in the draft. ' +
+    'Part two. Shared sentence that appears twice in the draft. Final ending.';
+  const ambiguousMatch = detectDraftBreakpoint({
+    docLeft: 'Shared sentence that appears twice in the draft.',
+    rawDraft: ambiguousDraft,
+    draftMarkup: false,
+  });
+  assert.equal(ambiguousMatch, null);
+
+  // P2 #4: L3 tail prefix alignment must not reuse a single draft span across repeated doc occurrences
+  const repeatedDoc = 'Observe. '.repeat(8) + 'Unique closing sentence at the very end.';
+  const singleCopyDraft = 'Intro text here. Observe. Middle section. Unique closing sentence at the very end.';
+  assert.equal(detectDraftBreakpoint({
+    docLeft: repeatedDoc,
+    rawDraft: singleCopyDraft,
+    draftMarkup: false,
+    brailleCropped: true,
+  }), null);
+
+  // P2 #5: Short full remainder right after caret triggers cursorInMiddle, while partial word prefix does not
+  const shortRemDraft = 'First sentence is complete. End.';
+  const shortRemMatch = detectDraftBreakpoint({
+    docLeft: 'First sentence is complete. ',
+    docRight: 'End.',
+    rawDraft: shortRemDraft,
+    draftMarkup: false,
+  });
+  assert(shortRemMatch);
+  assert.equal(shortRemMatch.cursorInMiddle, true);
+  assert.equal(shortRemMatch.remainderAlreadyPresent, true);
+  assert.equal(shortRemMatch.alreadyComplete, false);
+
+  const nonWordBoundaryMatch = detectDraftBreakpoint({
+    docLeft: 'First sentence is complete. ',
+    docRight: 'another paragraph below.',
+    rawDraft: 'First sentence is complete. a',
+    draftMarkup: false,
+  });
+  assert(nonWordBoundaryMatch);
+  assert.equal(nonWordBoundaryMatch.cursorInMiddle, undefined);
+  assert.equal(nonWordBoundaryMatch.remainderAlreadyPresent, undefined);
+});
+
+test('detectDraftBreakpoint rejects a prompt echo without a cropped read or an aligned lead-in', () => {
+  const rawDraft = 'Here is my answer about why climate change matters today.\nFirst, consider sea levels.';
+  const options = { docLeft: 'Explain why climate change matters today.\n', rawDraft, draftMarkup: false };
+  assert.equal(detectDraftBreakpoint({ ...options, brailleParagraphs: false }), null);
+  assert.equal(detectDraftBreakpoint({ ...options, brailleParagraphs: true, canvasPosition: '0:80:40' }), null);
+  assert.equal(detectDraftBreakpoint({ ...options, brailleCropped: true }), null);
+  assert.equal(detectDraftBreakpoint({
+    ...options,
+    fileId: 'doc-prompt',
+    documentTab: 't.0',
+    checkpoint: { fileId: 'doc-prompt', documentTab: 't.0', finalText: rawDraft, confirmedText: rawDraft.slice(0, 58) },
+  }), null);
+});
+
+test('detectDraftBreakpoint uses the checkpoint to disambiguate fuzzy repeated passages', () => {
+  const sentence = 'Shared sentence that appears twice in the draft.';
+  const docLeft = 'Shared sentence that apears twice in the draft.';
+  const identity = { fileId: 'doc-repeat', documentTab: 't.0' };
+  for (const gap of [' Part two. ', ' Part two. ' + 'Unrelated material between the two copies. '.repeat(10)]) {
+    const throughSecond = sentence + gap + sentence;
+    for (const ending of ['', ' This sentence is still unwritten.']) {
+      const rawDraft = throughSecond + ending;
+      const options = { ...identity, docLeft, rawDraft, draftMarkup: false };
+      assert.equal(detectDraftBreakpoint(options), null);
+      assert.equal(detectDraftBreakpoint({ ...options, brailleCropped: true }), null);
+
+      const checkpoint = { ...identity, finalText: rawDraft, confirmedText: throughSecond };
+      const atCheckpoint = detectDraftBreakpoint({ ...options, checkpoint });
+      assert.equal(atCheckpoint?.skipChars, throughSecond.length);
+      assert.equal(atCheckpoint?.matchedCheckpoint, true);
+      assert.equal(atCheckpoint?.alreadyComplete, ending === '');
+
+      const beforeSecond = { ...checkpoint, confirmedText: sentence + gap };
+      const afterCheckpoint = detectDraftBreakpoint({ ...options, checkpoint: beforeSecond });
+      assert.equal(afterCheckpoint?.skipChars, throughSecond.length);
+      assert.equal(afterCheckpoint?.matchedCheckpoint, false);
+
+      const beforeBoth = { ...checkpoint, confirmedText: sentence.slice(0, 16) };
+      assert.equal(detectDraftBreakpoint({ ...options, checkpoint: beforeBoth }), null);
+    }
+  }
+});
+
+test('detectDraftBreakpoint prefers a stronger live alignment after back-deletion through a repeated ending', () => {
+  const rawDraft = 'We read all the meeting notes together. All done. Next: All done. More follows.';
+  const identity = { fileId: 'doc-stale-checkpoint', documentTab: 't.0' };
+  const match = detectDraftBreakpoint({
+    ...identity,
+    docLeft: 'We read all the meeting notes togethex. All done.',
+    rawDraft,
+    draftMarkup: false,
+    checkpoint: { ...identity, finalText: rawDraft, confirmedText: rawDraft.slice(0, 65) },
+  });
+  assert.equal(match?.skipChars, 49);
+  assert.equal(match?.matchMode, 'aligned');
+  assert.equal(match?.matchedCheckpoint, false);
+});
+
+test('detectDraftBreakpoint aligns the full read when an exact suffix repeats the draft opening', () => {
+  const rawDraft = 'First consider the cost. The figures are clear. First consider the cost. Another issue follows.';
+  const doc = 'First consider the cost. The figurs are clear. First consider the cost.';
+  for (const [spaces, skipChars] of [['  ', 72], ['', 72], [' ', 73]]) {
+    const match = detectDraftBreakpoint({ docLeft: doc + spaces, rawDraft, draftMarkup: false });
+    assert.equal(match?.skipChars, skipChars);
+    assert.equal(match?.matchMode, 'aligned');
+  }
+});
+
+test('detectDraftBreakpoint preserves a draft-markup correction that has not been typed', () => {
+  const temporary = 'This sentnce has a long ending in common.';
+  const corrected = 'This sentence has a long ending in common.';
+  const identity = { fileId: 'doc-revision', documentTab: 't.0' };
+  for (const ending of ['', ' The next sentence follows.']) {
+    const options = {
+      ...identity,
+      docLeft: temporary,
+      rawDraft: `[[draft: ${temporary} => ${corrected}]]${ending}`,
+      draftMarkup: true,
+      brailleCropped: true,
+    };
+    const checkpoint = { ...identity, finalText: corrected + ending, confirmedText: temporary };
+    assert.equal(detectDraftBreakpoint({ ...options, checkpoint }), null);
+    assert.equal(detectDraftBreakpoint({ ...options, docLeft: 'Question\n' + temporary, checkpoint }), null);
+    assert.equal(detectDraftBreakpoint(options), null);
+
+    const completedCorrection = detectDraftBreakpoint({ ...options, docLeft: corrected, checkpoint });
+    assert.equal(completedCorrection?.skipChars, corrected.length);
+    assert.equal(completedCorrection?.alreadyComplete, ending === '');
+  }
+});
+
+test('detectDraftBreakpoint preserves partially typed or backspaced draft markup', () => {
+  const temporary = 'This sentnce has a long ending in common.';
+  const corrected = 'This sentence has a long ending in common.';
+  const correctedPrefix = 'This sentence has a long';
+  for (const lead of ['', 'Lead sentence. ']) {
+    for (const ending of ['', ' The next sentence follows.']) {
+      const options = {
+        rawDraft: `${lead}[[draft: ${temporary} => ${corrected}]]${ending}`,
+        draftMarkup: true,
+        brailleCropped: true,
+      };
+      assert.equal(detectDraftBreakpoint({ ...options, docLeft: 'This sentnce has a long' }), null);
+      assert.equal(detectDraftBreakpoint({ ...options, docLeft: lead + 'This sentnce has a long' }), null);
+      assert.equal(detectDraftBreakpoint({ ...options, docLeft: lead + correctedPrefix })?.skipChars,
+        lead.length + correctedPrefix.length);
+      assert.equal(detectDraftBreakpoint({ ...options, docLeft: correctedPrefix })?.skipChars,
+        lead.length + correctedPrefix.length);
+    }
+  }
+
+  const lead = 'The opening statement establishes the context of the discussion. ';
+  assert.equal(detectDraftBreakpoint({
+    docLeft: lead + 'tast last',
+    rawDraft: `${lead}[[draft: tast last word => test last word]]`,
+    draftMarkup: true,
+  }), null);
+
+  // A completed correction can contain the temporary phrase as a suffix.
+  const correctedEnding = 'Let us leave after the summer break.';
+  const match = detectDraftBreakpoint({
+    docLeft: lead.replace('statement', 'statment') + correctedEnding,
+    rawDraft: `${lead}[[draft: leave after the summer break. => ${correctedEnding}]] The next sentence follows.`,
+    draftMarkup: true,
+  });
+  assert.equal(match?.skipChars, lead.length + correctedEnding.length);
+  assert.equal(match?.matchMode, 'aligned');
+});
+
+test('detectDraftBreakpoint detects a full remainder ending in whitespace', () => {
+  for (const [docLeft, remainder] of [['First sentence is complete. ', 'End.\n'], ['First line done.', '\n']]) {
+    const match = detectDraftBreakpoint({
+      docLeft,
+      docRight: remainder + 'Next paragraph',
+      rawDraft: docLeft + remainder,
+      draftMarkup: false,
+    });
+    assert.equal(match?.skipChars, docLeft.length);
+    assert.equal(match?.remainderAlreadyPresent, true);
+    assert.equal(match?.cursorInMiddle, true);
+  }
+});
+
+test('detectDraftBreakpoint honors a short exact checkpoint beside an existing word', () => {
+  const rawDraft = ' with extra';
+  const identity = { fileId: 'doc-short-checkpoint', documentTab: 't.0' };
+  const options = { ...identity, docLeft: 'Answer with', rawDraft, draftMarkup: false };
+  const checkpoint = { ...identity, finalText: rawDraft, confirmedText: ' with' };
+  const match = detectDraftBreakpoint({ ...options, checkpoint });
+  assert.equal(match?.skipChars, 5);
+  assert.equal(match?.matchedCheckpoint, true);
+  assert.equal(detectDraftBreakpoint({ ...options, checkpoint: { ...checkpoint, confirmedText: ' with extra' } }), null);
+});
+
+test('detectDraftBreakpoint scores a short lead-in before a cropped Braille tail', () => {
+  const opening = 'An earlier paragraph sets the scene and establishes the context for the next page.\nIt had happened ';
+  const tail = ' the lantern flickered as distant thunder rolled across the abandoned railway station.';
+  const written = opening + 'before:' + tail;
+  const rawDraft = written + ' More remains to be written.';
+  const identity = { fileId: 'doc-cropped-lead', documentTab: 't.0' };
+  const options = {
+    ...identity,
+    docLeft: 'before;' + tail, // Six matching characters, a typo, then the 86-character tail.
+    rawDraft,
+    draftMarkup: false,
+    brailleParagraphs: true,
+    canvasPosition: '1:80:40',
+  };
+  for (const checkpoint of [undefined, { ...identity, finalText: rawDraft, confirmedText: written }]) {
+    const match = detectDraftBreakpoint({ ...options, checkpoint });
+    assert.equal(match?.skipChars, written.length);
+    assert.equal(match?.matchMode, 'tail');
+    assert.equal(match?.matchedCheckpoint, Boolean(checkpoint));
+  }
+});
+
+test('detectDraftBreakpoint requires a whole word for a short fuzzy tail', () => {
+  const opening = 'A long identical opening establishes enough evidence for alignment, before we begin ';
+  const options = { docLeft: opening + 'slow prep', draftMarkup: false };
+  assert.equal(detectDraftBreakpoint({ ...options, rawDraft: opening + 'fast preparation follows.' }), null);
+  const wholeWord = detectDraftBreakpoint({ ...options, rawDraft: opening + 'fast prep follows.' });
+  assert.equal(wholeWord?.afterHead, ' follows.');
+});
+
+test('detectDraftBreakpoint promptly rejects overlapping exact matches after trimming a trailing space', () => {
+  const options = { docLeft: 'a'.repeat(32_000) + ' ', rawDraft: 'a'.repeat(64_000), draftMarkup: false };
+  const start = performance.now();
+  const match = detectDraftBreakpoint(options);
+  const elapsed = performance.now() - start;
+  assert.equal(match, null);
+  assert(elapsed < 50, `Expected <50ms, took ${elapsed}ms`);
+});
+
+test('planBatchRecovery checks nextChar after batch boundary before retrying period', () => {
+  // P2 #6: Domain separator across batch boundary ("example." followed by "c" in "example.com") must reconcile
+  assert.equal(
+    planBatchRecovery({
+      actualSlice: 'exmple.',
+      expectedSlice: 'example.',
+      beforeSlice: '',
+      braille: false,
+      nextChar: 'c',
+    }).kind,
+    'reconcile',
+  );
+
+  for (const safeNext of [' ', '\n', undefined]) {
+    assert.deepEqual(
+      planBatchRecovery({
+        actualSlice: 'unfol.',
+        expectedSlice: 'unfold.',
+        beforeSlice: '',
+        braille: false,
+        nextChar: safeNext,
+      }),
+      { kind: 'heal', reactionDelayMs: 280, backspaces: 1, text: 'd.' },
+    );
+  }
+});
+
+test('planBatchRecovery combines planned and live neighbors with the confirmed token before a period', () => {
+  const base = { actualSlice: 'exmple.', expectedSlice: 'example.', beforeSlice: '', braille: false, nextChar: ' ' };
+  assert.equal(planBatchRecovery({ ...base, liveRightChar: 'c' }).kind, 'reconcile');
+  assert.equal(planBatchRecovery({ ...base, nextChar: 'c', liveRightChar: ' ' }).kind, 'reconcile');
+  assert.equal(planBatchRecovery({ ...base, leftContext: 'Previous sentence. ', liveRightChar: ' ' }).kind, 'heal');
+
+  for (const leftContext of ['https://example.', 'www.example.', 'example.', 'path/', 'name@']) {
+    const options = { ...base, actualSlice: 'og.', expectedSlice: 'org.', leftContext };
+    assert.equal(planBatchRecovery(options).kind, 'reconcile', leftContext);
+    assert.equal(planBatchRecovery({ ...options, actualSlice: 'org' }).kind, 'reconcile', leftContext);
+  }
+});
+
+test('planBatchRecovery restores a dropped period before a Braille NBSP', () => {
+  const options = { actualSlice: 'unfold', expectedSlice: 'unfold.', beforeSlice: '', liveRightChar: '\u00a0' };
+  assert.deepEqual(planBatchRecovery({ ...options, braille: true }), { kind: 'append', backspaces: 0, text: '.' });
+  assert.equal(planBatchRecovery({ ...options, braille: false }).kind, 'reconcile');
+  assert.equal(planBatchRecovery({ ...options, braille: true, liveRightChar: 'c' }).kind, 'reconcile');
+});
+
+test('detectDraftBreakpoint preserves pending corrections when live text extends a temporary checkpoint', () => {
+  const finalText = 'We have important historical evidence before publishing.';
+  const checkpoint = {
+    fileId: 'doc-temp-ext',
+    documentTab: 't.0',
+    finalText,
+    confirmedText: 'We have important evidence ',
+  };
+  assert.equal(detectDraftBreakpoint({
+    docLeft: 'We have important evidence b',
+    rawDraft: finalText,
+    draftMarkup: false,
+    checkpoint,
+    fileId: 'doc-temp-ext',
+    documentTab: 't.0',
+  }), null);
+  assert.equal(detectDraftBreakpoint({
+    docLeft: 'important evidence b',
+    rawDraft: finalText,
+    draftMarkup: false,
+    brailleCropped: true,
+    checkpoint,
+    fileId: 'doc-temp-ext',
+    documentTab: 't.0',
+  }), null);
+  const corrected = detectDraftBreakpoint({
+    docLeft: 'We have important historical evidence',
+    rawDraft: finalText,
+    draftMarkup: false,
+    checkpoint,
+    fileId: 'doc-temp-ext',
+    documentTab: 't.0',
+  });
+  assert.equal(corrected?.skipChars, 'We have important historical evidence'.length);
+});
+
+test('detectDraftBreakpoint rejects uncropped interior matches without a cropped read or checkpoint', () => {
+  const rawDraft = 'My introduction.\nClimate change -- causes and effects\nMy conclusion.';
+  const docLeft = 'Climate change \u2014 causes and effects\n';
+  assert.equal(detectDraftBreakpoint({
+    docLeft,
+    rawDraft,
+    draftMarkup: false,
+    brailleParagraphs: false,
+  }), null);
+  const cropped = detectDraftBreakpoint({
+    docLeft,
+    rawDraft,
+    draftMarkup: false,
+    brailleCropped: true,
+  });
+  assert.equal(cropped?.skipChars, 'My introduction.\nClimate change -- causes and effects\n'.length);
+});
+
+test('detectDraftBreakpoint flags cursorInMiddle when full short document tail begins the remainder', () => {
+  const match = detectDraftBreakpoint({
+    docLeft: 'First sentence is complete. ',
+    docRight: 'End here.',
+    rawDraft: 'First sentence is complete. End here. Final notes.',
+    draftMarkup: false,
+  });
+  assert.equal(match?.skipChars, 'First sentence is complete. '.length);
+  assert.equal(match?.cursorInMiddle, true);
+  assert.equal(match?.remainderAlreadyPresent, undefined);
 });

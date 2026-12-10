@@ -93,23 +93,6 @@
           <p id="fixture-note" class="fixture-banner" hidden>已加载 39 键回归夹具，编辑文本会切回自定义输入。</p>
         </div>
 
-        <div id="breakpoint-strip" class="breakpoint-strip" hidden>
-          <div class="breakpoint-head">
-            <span id="breakpoint-title" class="breakpoint-title">检测到可续打断点</span>
-            <span id="breakpoint-badge" class="breakpoint-badge" hidden>与暂停记录一致</span>
-            <button id="dismiss-breakpoint" class="icon-clear" type="button" aria-label="忽略断点提示" title="忽略断点提示">×</button>
-          </div>
-          <div class="breakpoint-preview" aria-label="断点位置预览">
-            <span id="breakpoint-before" class="breakpoint-before"></span>
-            <span class="caret-bar" aria-hidden="true"></span>
-            <span id="breakpoint-after" class="breakpoint-after"></span>
-          </div>
-          <div class="breakpoint-actions">
-            <button id="apply-breakpoint" class="outline-btn compact-btn breakpoint-btn" type="button">从断点继续</button>
-            <button id="mark-done-breakpoint" class="outline-btn compact-btn breakpoint-btn" type="button" hidden>标记本题已完成</button>
-          </div>
-        </div>
-
         <div id="anchor-strip" class="anchor-strip" hidden>
           <span class="anchor-label">插入点</span>
           <div class="anchor-track">
@@ -227,6 +210,27 @@
     </main>
 
     <footer class="panel-footer">
+      <div id="breakpoint-strip" class="breakpoint-strip" hidden>
+        <div class="breakpoint-head">
+          <span id="breakpoint-title" class="breakpoint-title">检测到可续打断点</span>
+          <span id="breakpoint-badge" class="breakpoint-badge">全文对照</span>
+        </div>
+        <div class="breakpoint-progress" aria-hidden="true">
+          <div id="breakpoint-progress-fill" class="breakpoint-progress-fill"></div>
+        </div>
+        <p id="breakpoint-note" class="breakpoint-note" hidden></p>
+        <div class="breakpoint-preview" aria-label="断点位置预览">
+          <span id="breakpoint-before" class="breakpoint-before"></span>
+          <span class="caret-bar" aria-hidden="true"></span>
+          <span id="breakpoint-after" class="breakpoint-after"></span>
+        </div>
+        <div class="breakpoint-actions">
+          <button id="apply-breakpoint" class="outline-btn compact-btn breakpoint-btn" type="button">仅裁剪草稿</button>
+          <button id="mark-done-breakpoint" class="outline-btn compact-btn breakpoint-btn" type="button" hidden>标记本题已完成</button>
+          <button id="dismiss-breakpoint" class="ghost-chip breakpoint-dismiss" type="button">从头重写</button>
+        </div>
+      </div>
+
       <div id="progress-wrap" class="progress-wrap" hidden>
         <div class="progress-bars" aria-hidden="true">
           <progress id="sent-bar" max="1" value="0"></progress>

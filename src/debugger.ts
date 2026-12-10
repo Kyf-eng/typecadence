@@ -217,7 +217,7 @@ export class DebuggerSession {
       if (first.text !== last.text || first.caret !== last.caret ||
           !sameCanvasPosition(first.canvasPosition, last.canvasPosition, 2) ||
           first.paragraphAXText !== last.paragraphAXText) {
-        throw new TypingError('本次读取期间正文或光标发生了变化。', 'evidence');
+        throw new TypingError('本次读取期间正文或光标发生了变化。', 'evidence', { transient: true });
       }
       return {
         text: last.text, caret: last.caret, editorNode, canvasPosition: last.canvasPosition,
@@ -304,6 +304,7 @@ const readProblems = {
   table: '当前光标位于表格单元格内，暂不支持直接写入表格。请将光标移到表格外的普通正文行再检查。',
 };
 type LiveReadProblem = { problem: keyof typeof readProblems };
+export const CANVAS_CARET_ERROR_MESSAGE = readProblems.canvasCaret;
 
 export function parseRead(remote: RemoteResult): LiveRead {
   const value = remote.result?.value as LiveRead | LiveReadProblem | null | undefined;
@@ -332,7 +333,7 @@ export function verifyAX(node: AXNode, observed: LiveRead): void {
   if (value === observed.text || (observed.terminalFiller && value === observed.text + '\n') ||
       (observed.paragraphAXText !== undefined && value === observed.paragraphAXText) ||
       (value === undefined && observed.text === '')) return;
-  throw new TypingError('Chrome 的无障碍正文和编辑框内的文本不一致。', 'evidence');
+  throw new TypingError('Chrome 的无障碍正文和编辑框内的文本不一致。', 'evidence', { transient: true });
 }
 
 // These two functions run in an isolated world. They only resolve and sample the editor.
@@ -378,7 +379,7 @@ function refocusDocsEditorIfIdle(): boolean {
   return true;
 }
 
-function readLiveEditor(this: HTMLElement): LiveRead | LiveReadProblem {
+export function readLiveEditor(this: HTMLElement): LiveRead | LiveReadProblem {
   const owner = this.ownerDocument;
   const frame = owner.defaultView?.frameElement;
   const topDocument = frame?.ownerDocument ?? owner;
@@ -562,9 +563,19 @@ function readLiveEditor(this: HTMLElement): LiveRead | LiveReadProblem {
       }
       if (parent === anchorNode && index === anchorOffset) caret = text.length;
       if (name === 'SPAN' && isSoftWrap(child as Element, parent)) {
-        if (child.contains(anchorNode)) unsupported = true;
         // The end-of-line character belongs to the paragraph. The presentation break does not.
         const character = child.firstChild!.nodeValue!;
+        if (child.contains(anchorNode)) {
+          if (anchorNode === child.firstChild && anchorOffset >= 0 && anchorOffset <= character.length) {
+            caret = text.length + anchorOffset;
+          } else if (anchorNode === child && anchorOffset === 0) {
+            caret = text.length;
+          } else if (anchorNode === child && anchorOffset === 1) {
+            caret = text.length + character.length;
+          } else {
+            unsupported = true;
+          }
+        }
         append(character, character + '\n');
         hasSoftWrap = true;
         terminalFiller = false;
